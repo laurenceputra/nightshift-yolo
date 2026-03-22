@@ -3,8 +3,8 @@ schedule:
 
 budget:
   mode: daily
-  max_percent: 100
-  reserve_percent: 0
+  max_percent: 80
+  reserve_percent: 20
   billing_mode: subscription
   calibrate_enabled: true
   snapshot_interval: 30m

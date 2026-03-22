@@ -12,6 +12,24 @@ resolve_source() {
   printf '%s\n' "${src}"
 }
 
+lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+normalize_boolean() {
+  case "$(lower "$1")" in
+    true|1|yes|on)
+      printf 'true\n'
+      ;;
+    false|0|no|off)
+      printf 'false\n'
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 SELF_PATH="$(resolve_source "${BASH_SOURCE[0]}")"
 BIN_DIR="$(cd "$(dirname "${SELF_PATH}")" && pwd)"
 REPO_DIR="$(cd "${BIN_DIR}/.." && pwd)"
@@ -25,6 +43,36 @@ INTERVAL_SECONDS="${NIGHTSHIFT_YOLO_INTERVAL_SECONDS:-21600}"
 MAX_TASKS="${NIGHTSHIFT_YOLO_MAX_TASKS:-1}"
 MAX_PROJECTS="${NIGHTSHIFT_YOLO_MAX_PROJECTS:-0}"
 WORKSPACE="$(pwd)"
+
+OVERRIDE_NIGHTSHIFT_VERSION="${NIGHTSHIFT_YOLO_NIGHTSHIFT_VERSION:-}"
+OVERRIDE_CODEX_VERSION="${NIGHTSHIFT_YOLO_CODEX_VERSION:-}"
+OVERRIDE_COPILOT_VERSION="${NIGHTSHIFT_YOLO_COPILOT_VERSION:-}"
+
+MAX_PERCENT="${NIGHTSHIFT_YOLO_MAX_PERCENT:-80}"
+RESERVE_PERCENT="${NIGHTSHIFT_YOLO_RESERVE_PERCENT:-20}"
+BILLING_MODE="${NIGHTSHIFT_YOLO_BILLING_MODE:-subscription}"
+SNAPSHOT_INTERVAL="${NIGHTSHIFT_YOLO_SNAPSHOT_INTERVAL:-30m}"
+PROJECTS_FILE="${NIGHTSHIFT_YOLO_PROJECTS_FILE:-}"
+
+CALIBRATE_ENABLED='true'
+if [[ -v NIGHTSHIFT_YOLO_CALIBRATE_ENABLED ]]; then
+  if ! CALIBRATE_ENABLED="$(normalize_boolean "${NIGHTSHIFT_YOLO_CALIBRATE_ENABLED}")"; then
+    printf 'Invalid NIGHTSHIFT_YOLO_CALIBRATE_ENABLED value: %s\n' "${NIGHTSHIFT_YOLO_CALIBRATE_ENABLED}" >&2
+    exit 1
+  fi
+fi
+
+declare -a INCLUDE_PATHS=()
+declare -a EXCLUDE_PATHS=()
+
+if [[ -v NIGHTSHIFT_YOLO_INCLUDE && -n "${NIGHTSHIFT_YOLO_INCLUDE}" ]]; then
+  IFS=':' read -r -a INCLUDE_PATHS <<< "${NIGHTSHIFT_YOLO_INCLUDE}"
+fi
+
+if [[ -v NIGHTSHIFT_YOLO_EXCLUDE && -n "${NIGHTSHIFT_YOLO_EXCLUDE}" ]]; then
+  IFS=':' read -r -a EXCLUDE_PATHS <<< "${NIGHTSHIFT_YOLO_EXCLUDE}"
+fi
+
 REBUILD=0
 DRY_RUN=0
 FOREGROUND=0
@@ -32,34 +80,212 @@ RUN_ONCE=0
 PROVIDER_FLAGS_SET=0
 ENABLE_CODEX=0
 ENABLE_COPILOT=0
+INCLUDE_FLAGS_SET=0
+EXCLUDE_FLAGS_SET=0
+CALIBRATE_FLAGS=0
+
+declare -a LOG_ARGS=()
+declare -a PREFLIGHT_RESULTS=()
+declare -a PREFLIGHT_WARNING_LINES=()
+
+PREFLIGHT_FAILED=0
+PREFLIGHT_WARNINGS=0
+
+SUMMARY_WORKSPACE=""
+SUMMARY_BUDGET_MODE=""
+SUMMARY_BUDGET_MAX_PERCENT=""
+SUMMARY_BUDGET_RESERVE_PERCENT=""
+SUMMARY_BUDGET_BILLING_MODE=""
+SUMMARY_BUDGET_CALIBRATE_ENABLED=""
+SUMMARY_BUDGET_SNAPSHOT_INTERVAL=""
+SUMMARY_PROVIDER_PREFERENCE=""
+SUMMARY_PROJECT_COUNT="0"
+declare -a SUMMARY_ENABLED_PROVIDERS=()
+declare -a SUMMARY_PROJECTS=()
+
+TOOL_VERSIONS_RESOLVED=0
+TOOL_VERSIONS_RESOLUTION_ERROR=""
+REQUESTED_NIGHTSHIFT_VERSION=""
+REQUESTED_CODEX_VERSION=""
+REQUESTED_COPILOT_VERSION=""
+NIGHTSHIFT_NATIVE_VALIDATION_OUTPUT=""
+
+IMAGE_LABEL_NIGHTSHIFT_VERSION='io.nightshift-yolo.nightshift-version'
+IMAGE_LABEL_CODEX_VERSION='io.nightshift-yolo.codex-version'
+IMAGE_LABEL_COPILOT_VERSION='io.nightshift-yolo.copilot-version'
 
 usage() {
   cat <<'EOF'
 Usage:
-  nightshift-yolo start [--workspace PATH] [--days N] [--interval SECONDS] [--max-tasks N] [--max-projects N] [--codex] [--copilot] [--rebuild] [--foreground] [--once] [--dry-run]
+  nightshift-yolo preflight [--workspace PATH] [common config flags]
+  nightshift-yolo start [--workspace PATH] [--days N] [--interval SECONDS] [--max-tasks N] [--max-projects N] [--rebuild] [--foreground] [--once] [--dry-run] [common config flags]
   nightshift-yolo stop [--workspace PATH]
   nightshift-yolo status [--workspace PATH]
   nightshift-yolo logs [--workspace PATH] [docker logs args...]
-  nightshift-yolo config [--workspace PATH] [--days N] [--codex] [--copilot]
+  nightshift-yolo config [--workspace PATH] [common config flags]
   nightshift-yolo version
+
+Common config flags:
+  --codex | --copilot         Enable providers; default is both with codex preferred first
+  --max-percent N             Budget cap percent (default: 80)
+  --reserve-percent N         Budget reserve percent (default: 20)
+  --billing-mode MODE         subscription or api (default: subscription)
+  --calibrate | --no-calibrate
+  --snapshot-interval DUR     Go-style duration such as 30m, 1h, 90s (default: 30m)
+  --include PATH              Repeatable repo include override
+  --exclude PATH              Repeatable repo exclude override
+  --projects-file PATH        Explicit workspace-relative project manifest
+
+Notes:
+  - Budget mode is fixed to daily in this release.
+  - Run preflight first to validate auth, Docker, SSH, and project selection.
+  - Provider ordering is preference-only; this launcher does not partition quota by provider.
 EOF
 }
 
-version() {
+version_number() {
   if [[ -f "${VERSION_FILE}" ]]; then
     tr -d '\n' < "${VERSION_FILE}"
   else
     printf 'unknown'
   fi
-  printf '\n'
+}
+
+fatal() {
+  printf '%s\n' "$1" >&2
+  exit 1
+}
+
+require_arg() {
+  local flag="$1"
+  local value="${2:-}"
+  if [[ -z "${value}" ]]; then
+    fatal "Missing value for ${flag}"
+  fi
 }
 
 sha256_short() {
   if command -v sha256sum >/dev/null 2>&1; then
-    printf '%s' "$1" | sha256sum | awk '{print substr($1,1,12)}'
+    printf '%s' "$1" | sha256sum | cut -c1-12
   else
-    printf '%s' "$1" | shasum -a 256 | awk '{print substr($1,1,12)}'
+    printf '%s' "$1" | shasum -a 256 | cut -c1-12
   fi
+}
+
+file_sha256() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "${path}" | cut -d' ' -f1
+  else
+    shasum -a 256 "${path}" | cut -d' ' -f1
+  fi
+}
+
+realpath_existing() {
+  node -e 'const fs=require("fs"); process.stdout.write(fs.realpathSync.native(process.argv[1]));' "$1"
+}
+
+fetch_json_field() {
+  local url="$1"
+  local field="$2"
+  node -e '
+    const https = require("https")
+    const url = process.argv[1]
+    const field = process.argv[2]
+    const req = https.get(url, {
+      headers: {
+        "User-Agent": "nightshift-yolo",
+        "Accept": "application/json"
+      }
+    }, (res) => {
+      if (res.statusCode !== 200) {
+        console.error(`Request failed: ${res.statusCode}`)
+        process.exit(1)
+      }
+      let body = ""
+      res.setEncoding("utf8")
+      res.on("data", (chunk) => { body += chunk })
+      res.on("end", () => {
+        const parsed = JSON.parse(body)
+        const value = parsed[field]
+        if (typeof value !== "string" || value.length === 0) {
+          console.error(`Missing field: ${field}`)
+          process.exit(1)
+        }
+        process.stdout.write(value)
+      })
+    })
+    req.setTimeout(10000, () => {
+      req.destroy(new Error("timeout"))
+    })
+    req.on("error", (error) => {
+      console.error(error.message)
+      process.exit(1)
+    })
+  ' "$url" "$field"
+}
+
+resolve_latest_nightshift_version() {
+  if [[ -n "${OVERRIDE_NIGHTSHIFT_VERSION}" ]]; then
+    printf '%s\n' "${OVERRIDE_NIGHTSHIFT_VERSION}"
+    return
+  fi
+  fetch_json_field 'https://api.github.com/repos/marcus/nightshift/releases/latest' 'tag_name'
+}
+
+resolve_latest_npm_package_version() {
+  local package_name="$1"
+  local override_value="$2"
+  if [[ -n "${override_value}" ]]; then
+    printf '%s\n' "${override_value}"
+    return
+  fi
+  local encoded_name
+  encoded_name="$(node -e 'process.stdout.write(encodeURIComponent(process.argv[1]))' "${package_name}")"
+  fetch_json_field "https://registry.npmjs.org/${encoded_name}/latest" 'version'
+}
+
+resolve_requested_tool_versions() {
+  if [[ "${TOOL_VERSIONS_RESOLVED}" == "1" ]]; then
+    return 0
+  fi
+
+  TOOL_VERSIONS_RESOLUTION_ERROR=''
+
+  if ! REQUESTED_NIGHTSHIFT_VERSION="$(resolve_latest_nightshift_version 2>&1)"; then
+    TOOL_VERSIONS_RESOLUTION_ERROR="Unable to resolve latest Nightshift version: ${REQUESTED_NIGHTSHIFT_VERSION}"
+    return 1
+  fi
+
+  if ! REQUESTED_CODEX_VERSION="$(resolve_latest_npm_package_version '@openai/codex' "${OVERRIDE_CODEX_VERSION}" 2>&1)"; then
+    TOOL_VERSIONS_RESOLUTION_ERROR="Unable to resolve latest Codex version: ${REQUESTED_CODEX_VERSION}"
+    return 1
+  fi
+
+  if ! REQUESTED_COPILOT_VERSION="$(resolve_latest_npm_package_version '@github/copilot' "${OVERRIDE_COPILOT_VERSION}" 2>&1)"; then
+    TOOL_VERSIONS_RESOLUTION_ERROR="Unable to resolve latest Copilot version: ${REQUESTED_COPILOT_VERSION}"
+    return 1
+  fi
+
+  TOOL_VERSIONS_RESOLVED=1
+  return 0
+}
+
+selected_image_label() {
+  local label_name="$1"
+  local value
+  value="$(docker image inspect --format "{{ index .Config.Labels \"${label_name}\" }}" "${IMAGE}" 2>/dev/null || true)"
+  if [[ "${value}" == '<no value>' ]]; then
+    value=''
+  fi
+  printf '%s\n' "${value}"
+}
+
+image_matches_requested_versions() {
+  resolve_requested_tool_versions || return 1
+  [[ "$(selected_image_label "${IMAGE_LABEL_NIGHTSHIFT_VERSION}")" == "${REQUESTED_NIGHTSHIFT_VERSION}" ]] || return 1
+  [[ "$(selected_image_label "${IMAGE_LABEL_CODEX_VERSION}")" == "${REQUESTED_CODEX_VERSION}" ]] || return 1
+  [[ "$(selected_image_label "${IMAGE_LABEL_COPILOT_VERSION}")" == "${REQUESTED_COPILOT_VERSION}" ]] || return 1
 }
 
 workspace_state_dir() {
@@ -67,60 +293,826 @@ workspace_state_dir() {
   local state_parent
   if [[ -n "${XDG_STATE_HOME:-}" ]]; then
     state_parent="${XDG_STATE_HOME}"
-  elif mkdir -p "${HOME}/.local/state" >/dev/null 2>&1; then
+  elif [[ -d "${HOME}/.local/state" || -d "${HOME}/.local" || -w "${HOME}" ]]; then
     state_parent="${HOME}/.local/state"
   else
     state_parent="${ws}/.nightshift-yolo-state"
   fi
-  local state_root="${state_parent}/nightshift-yolo"
-  local hash
-  hash="$(sha256_short "${ws}")"
-  printf '%s/%s\n' "${state_root}" "${hash}"
+  printf '%s/%s\n' "${state_parent}/nightshift-yolo" "$(sha256_short "${ws}")"
 }
 
 container_name() {
   local ws="$1"
-  local base hash
-  base="$(basename "${ws}")"
-  hash="$(sha256_short "${ws}")"
-  printf 'nightshift-yolo-%s-%s\n' "${base}" "${hash}"
+  printf 'nightshift-yolo-%s-%s\n' "$(basename "${ws}")" "$(sha256_short "${ws}")"
 }
 
-ensure_docker() {
-  if [[ "${DRY_RUN}" == "1" ]]; then
+target_config_path() {
+  local ws="$1"
+  local state_dir
+  state_dir="$(workspace_state_dir "${ws}")"
+  printf '%s/home/.config/nightshift/config.yaml\n' "${state_dir}"
+}
+
+target_projects_path() {
+  local ws="$1"
+  local state_dir
+  state_dir="$(workspace_state_dir "${ws}")"
+  printf '%s/active-projects.txt\n' "${state_dir}"
+}
+
+launch_state_path() {
+  local ws="$1"
+  printf '%s/last-launch.env\n' "$(workspace_state_dir "${ws}")"
+}
+
+launch_projects_path() {
+  local ws="$1"
+  printf '%s/last-launch-projects.txt\n' "$(workspace_state_dir "${ws}")"
+}
+
+resolve_workspace() {
+  local ws="$1"
+  if [[ ! -d "${ws}" ]]; then
+    fatal "Workspace does not exist: ${ws}"
+  fi
+  realpath_existing "${ws}"
+}
+
+join_csv() {
+  local first=1
+  local value
+  for value in "$@"; do
+    if [[ "${first}" == "1" ]]; then
+      printf '%s' "${value}"
+      first=0
+    else
+      printf ',%s' "${value}"
+    fi
+  done
+}
+
+join_human() {
+  local first=1
+  local value
+  for value in "$@"; do
+    if [[ "${first}" == "1" ]]; then
+      printf '%s' "${value}"
+      first=0
+    else
+      printf ', %s' "${value}"
+    fi
+  done
+}
+
+append_drift() {
+  local label="$1"
+  if [[ "${drift}" == 'none' ]]; then
+    drift="${label}"
+  else
+    drift="${drift}, ${label}"
+  fi
+}
+
+docker_cli_available() {
+  command -v docker >/dev/null 2>&1
+}
+
+docker_daemon_available() {
+  docker info >/dev/null 2>&1
+}
+
+docker_image_exists() {
+  docker image inspect "${IMAGE}" >/dev/null 2>&1
+}
+
+selected_image_id() {
+  docker image inspect --format '{{.Id}}' "${IMAGE}" 2>/dev/null || true
+}
+
+init_summary() {
+  SUMMARY_WORKSPACE=""
+  SUMMARY_BUDGET_MODE=""
+  SUMMARY_BUDGET_MAX_PERCENT=""
+  SUMMARY_BUDGET_RESERVE_PERCENT=""
+  SUMMARY_BUDGET_BILLING_MODE=""
+  SUMMARY_BUDGET_CALIBRATE_ENABLED=""
+  SUMMARY_BUDGET_SNAPSHOT_INTERVAL=""
+  SUMMARY_PROVIDER_PREFERENCE=""
+  SUMMARY_PROJECT_COUNT="0"
+  SUMMARY_ENABLED_PROVIDERS=()
+  SUMMARY_PROJECTS=()
+}
+
+load_summary() {
+  local summary_file="$1"
+  init_summary
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    local key="${line%%=*}"
+    local value="${line#*=}"
+    case "${key}" in
+      workspace)
+        SUMMARY_WORKSPACE="${value}"
+        ;;
+      budget_mode)
+        SUMMARY_BUDGET_MODE="${value}"
+        ;;
+      budget_max_percent)
+        SUMMARY_BUDGET_MAX_PERCENT="${value}"
+        ;;
+      budget_reserve_percent)
+        SUMMARY_BUDGET_RESERVE_PERCENT="${value}"
+        ;;
+      budget_billing_mode)
+        SUMMARY_BUDGET_BILLING_MODE="${value}"
+        ;;
+      budget_calibrate_enabled)
+        SUMMARY_BUDGET_CALIBRATE_ENABLED="${value}"
+        ;;
+      budget_snapshot_interval)
+        SUMMARY_BUDGET_SNAPSHOT_INTERVAL="${value}"
+        ;;
+      provider_preference)
+        SUMMARY_PROVIDER_PREFERENCE="${value}"
+        ;;
+      provider_enabled)
+        SUMMARY_ENABLED_PROVIDERS+=("${value}")
+        ;;
+      project_count)
+        SUMMARY_PROJECT_COUNT="${value}"
+        ;;
+      project)
+        SUMMARY_PROJECTS+=("${value}")
+        ;;
+    esac
+  done < "${summary_file}"
+}
+
+print_projects() {
+  local prefix="$1"
+  if [[ "${SUMMARY_PROJECT_COUNT}" == "0" ]]; then
+    printf '%snone\n' "${prefix}"
     return
   fi
-  if ! command -v docker >/dev/null 2>&1; then
-    echo "Docker is required." >&2
-    exit 127
+  local project
+  for project in "${SUMMARY_PROJECTS[@]}"; do
+    printf '%s%s\n' "${prefix}" "${project}"
+  done
+}
+
+print_effective_summary() {
+  local ws="$1"
+  local config_path="$2"
+  local config_status="$3"
+  printf 'Workspace: %s\n' "${ws}"
+  printf 'Providers: %s\n' "$(join_human "${SUMMARY_ENABLED_PROVIDERS[@]}")"
+  printf 'Provider preference: %s\n' "${SUMMARY_PROVIDER_PREFERENCE//,/, }"
+  printf 'Budget: mode=%s max=%s reserve=%s billing=%s calibrate=%s snapshot=%s\n' \
+    "${SUMMARY_BUDGET_MODE}" \
+    "${SUMMARY_BUDGET_MAX_PERCENT}%" \
+    "${SUMMARY_BUDGET_RESERVE_PERCENT}%" \
+    "${SUMMARY_BUDGET_BILLING_MODE}" \
+    "${SUMMARY_BUDGET_CALIBRATE_ENABLED}" \
+    "${SUMMARY_BUDGET_SNAPSHOT_INTERVAL}"
+  printf 'Generated config path: %s\n' "${config_path}"
+  printf 'Generated config status: %s\n' "${config_status}"
+  printf 'Active projects: %s\n' "${SUMMARY_PROJECT_COUNT}"
+  printf 'Final project list:\n'
+  print_projects '  - '
+}
+
+render_generator_args() {
+  local output="$1"
+  local projects_output="$2"
+  local summary_output="$3"
+
+  local args=(
+    --workspace "${WORKSPACE}"
+    --days "${DAYS}"
+    --output "${output}"
+    --projects-output "${projects_output}"
+    --summary-output "${summary_output}"
+    --max-percent "${MAX_PERCENT}"
+    --reserve-percent "${RESERVE_PERCENT}"
+    --billing-mode "${BILLING_MODE}"
+    --snapshot-interval "${SNAPSHOT_INTERVAL}"
+  )
+
+  if [[ "${CALIBRATE_ENABLED}" == "true" ]]; then
+    args+=(--calibrate)
+  else
+    args+=(--no-calibrate)
   fi
-  if ! docker info >/dev/null 2>&1; then
-    echo "Docker daemon is not running." >&2
-    exit 1
+
+  if [[ -n "${PROJECTS_FILE}" ]]; then
+    args+=(--projects-file "${PROJECTS_FILE}")
+  fi
+
+  local include_path
+  for include_path in "${INCLUDE_PATHS[@]}"; do
+    args+=(--include "${include_path}")
+  done
+
+  local exclude_path
+  for exclude_path in "${EXCLUDE_PATHS[@]}"; do
+    args+=(--exclude "${exclude_path}")
+  done
+
+  if [[ "${PROVIDER_FLAGS_SET}" == "1" ]]; then
+    if [[ "${ENABLE_CODEX}" == "1" ]]; then
+      args+=(--codex)
+    fi
+    if [[ "${ENABLE_COPILOT}" == "1" ]]; then
+      args+=(--copilot)
+    fi
+  fi
+
+  printf '%s\0' "${args[@]}"
+}
+
+generate_rendered_config() {
+  local output="$1"
+  local projects_output="$2"
+  local summary_output="$3"
+  local -a args=()
+  while IFS= read -r -d '' item; do
+    args+=("${item}")
+  done < <(render_generator_args "${output}" "${projects_output}" "${summary_output}")
+  "${GENERATOR}" "${args[@]}"
+}
+
+build_image() {
+  resolve_requested_tool_versions || return 1
+  docker build \
+    --pull \
+    -t "${IMAGE}" \
+    -f "${DOCKERFILE}" \
+    --build-arg "NIGHTSHIFT_VERSION=${REQUESTED_NIGHTSHIFT_VERSION}" \
+    --build-arg "CODEX_VERSION=${REQUESTED_CODEX_VERSION}" \
+    --build-arg "COPILOT_VERSION=${REQUESTED_COPILOT_VERSION}" \
+    "${REPO_DIR}"
+}
+
+ensure_image_current() {
+  if ! docker_image_exists; then
+    build_image
+    return $?
+  fi
+
+  if [[ "${REBUILD}" == "1" ]]; then
+    build_image
+    return $?
+  fi
+
+  if resolve_requested_tool_versions; then
+    if ! image_matches_requested_versions; then
+      printf 'Updating image %s to Nightshift %s, Codex %s, Copilot %s\n' \
+        "${IMAGE}" \
+        "${REQUESTED_NIGHTSHIFT_VERSION}" \
+        "${REQUESTED_CODEX_VERSION}" \
+        "${REQUESTED_COPILOT_VERSION}"
+      build_image
+    fi
+    return 0
+  fi
+
+  printf 'Warning: %s\n' "${TOOL_VERSIONS_RESOLUTION_ERROR}" >&2
+  printf 'Warning: using existing image %s without checking for newer tool versions.\n' "${IMAGE}" >&2
+  return 0
+}
+
+record_preflight() {
+  local status="$1"
+  local name="$2"
+  local detail="$3"
+  local fix="$4"
+  PREFLIGHT_RESULTS+=("${status}|${name}|${detail}|${fix}")
+  case "${status}" in
+    FAIL)
+      PREFLIGHT_FAILED=1
+      ;;
+    WARN)
+      PREFLIGHT_WARNINGS=1
+      PREFLIGHT_WARNING_LINES+=("${name}: ${detail}")
+      ;;
+  esac
+}
+
+preflight_reset() {
+  PREFLIGHT_RESULTS=()
+  PREFLIGHT_WARNING_LINES=()
+  PREFLIGHT_FAILED=0
+  PREFLIGHT_WARNINGS=0
+}
+
+project_uses_ssh_remote() {
+  local repo="$1"
+  local remote_name
+  while IFS= read -r remote_name; do
+    [[ -n "${remote_name}" ]] || continue
+    local remote_url
+    remote_url="$(git -C "${repo}" remote get-url "${remote_name}" 2>/dev/null || true)"
+    if [[ "${remote_url}" == git@* || "${remote_url}" == ssh://* ]]; then
+      return 0
+    fi
+  done < <(git -C "${repo}" remote 2>/dev/null || true)
+  return 1
+}
+
+first_nonempty_line() {
+  local input="$1"
+  local line
+  while IFS= read -r line; do
+    if [[ -n "${line}" ]]; then
+      printf '%s\n' "${line}"
+      return 0
+    fi
+  done <<< "${input}"
+  return 1
+}
+
+probe_versions() {
+  VERSION_IMAGE_ID=''
+  VERSION_NIGHTSHIFT_REQUESTED='unavailable'
+  VERSION_CODEX_REQUESTED='unavailable'
+  VERSION_COPILOT_REQUESTED='unavailable'
+  VERSION_NIGHTSHIFT_IMAGE='unavailable'
+  VERSION_CODEX_IMAGE='unavailable'
+  VERSION_COPILOT_IMAGE='unavailable'
+  VERSION_NIGHTSHIFT_EFFECTIVE='unavailable'
+  VERSION_CODEX_EFFECTIVE='unavailable'
+  VERSION_COPILOT_EFFECTIVE='unavailable'
+
+  if resolve_requested_tool_versions; then
+    VERSION_NIGHTSHIFT_REQUESTED="${REQUESTED_NIGHTSHIFT_VERSION}"
+    VERSION_CODEX_REQUESTED="${REQUESTED_CODEX_VERSION}"
+    VERSION_COPILOT_REQUESTED="${REQUESTED_COPILOT_VERSION}"
+  fi
+
+  if ! docker_cli_available || ! docker_daemon_available || ! docker_image_exists; then
+    return
+  fi
+
+  VERSION_IMAGE_ID="$(selected_image_id)"
+  VERSION_NIGHTSHIFT_IMAGE="$(selected_image_label "${IMAGE_LABEL_NIGHTSHIFT_VERSION}")"
+  VERSION_CODEX_IMAGE="$(selected_image_label "${IMAGE_LABEL_CODEX_VERSION}")"
+  VERSION_COPILOT_IMAGE="$(selected_image_label "${IMAGE_LABEL_COPILOT_VERSION}")"
+  VERSION_NIGHTSHIFT_EFFECTIVE="$(docker run --rm --entrypoint bash "${IMAGE}" -lc 'nightshift --version 2>/dev/null | sed -n "1p"' 2>/dev/null || true)"
+  VERSION_CODEX_EFFECTIVE="$(docker run --rm --entrypoint bash "${IMAGE}" -lc 'codex --version 2>/dev/null | sed -n "1p"' 2>/dev/null || true)"
+  VERSION_COPILOT_EFFECTIVE="$(docker run --rm --entrypoint bash "${IMAGE}" -lc 'if command -v copilot >/dev/null 2>&1; then copilot --version 2>/dev/null | sed -n "1p"; elif gh copilot --version >/dev/null 2>&1; then gh copilot --version 2>/dev/null | sed -n "1p"; else printf unavailable; fi' 2>/dev/null || true)"
+
+  [[ -n "${VERSION_NIGHTSHIFT_IMAGE}" ]] || VERSION_NIGHTSHIFT_IMAGE='unavailable'
+  [[ -n "${VERSION_CODEX_IMAGE}" ]] || VERSION_CODEX_IMAGE='unavailable'
+  [[ -n "${VERSION_COPILOT_IMAGE}" ]] || VERSION_COPILOT_IMAGE='unavailable'
+  [[ -n "${VERSION_NIGHTSHIFT_EFFECTIVE}" ]] || VERSION_NIGHTSHIFT_EFFECTIVE='unavailable'
+  [[ -n "${VERSION_CODEX_EFFECTIVE}" ]] || VERSION_CODEX_EFFECTIVE='unavailable'
+  [[ -n "${VERSION_COPILOT_EFFECTIVE}" ]] || VERSION_COPILOT_EFFECTIVE='unavailable'
+}
+
+print_versions() {
+  probe_versions
+  printf 'Launcher: %s\n' "$(version_number)"
+  printf 'Image: %s\n' "${IMAGE}"
+  if [[ -n "${VERSION_IMAGE_ID}" ]]; then
+    printf 'Image ID: %s\n' "${VERSION_IMAGE_ID}"
+  fi
+  printf 'Nightshift requested: %s\n' "${VERSION_NIGHTSHIFT_REQUESTED}"
+  printf 'Nightshift image: %s\n' "${VERSION_NIGHTSHIFT_IMAGE}"
+  printf 'Nightshift effective: %s\n' "${VERSION_NIGHTSHIFT_EFFECTIVE}"
+  printf 'Codex requested: %s\n' "${VERSION_CODEX_REQUESTED}"
+  printf 'Codex image: %s\n' "${VERSION_CODEX_IMAGE}"
+  printf 'Codex effective: %s\n' "${VERSION_CODEX_EFFECTIVE}"
+  printf 'Copilot requested: %s\n' "${VERSION_COPILOT_REQUESTED}"
+  printf 'Copilot image: %s\n' "${VERSION_COPILOT_IMAGE}"
+  printf 'Copilot effective: %s\n' "${VERSION_COPILOT_EFFECTIVE}"
+}
+
+run_preflight_checks() {
+  local projects_file="$1"
+  local rendered_config="$2"
+  local native_home="$3"
+  preflight_reset
+
+  if docker_cli_available; then
+    record_preflight PASS 'Docker CLI' 'docker command is available' 'Install Docker and ensure `docker` is on PATH.'
+  else
+    record_preflight FAIL 'Docker CLI' 'docker command is not available' 'Install Docker and ensure `docker` is on PATH.'
+  fi
+
+  if docker_cli_available && docker_daemon_available; then
+    record_preflight PASS 'Docker daemon' 'Docker daemon is reachable' 'Start the Docker daemon and retry.'
+  else
+    record_preflight FAIL 'Docker daemon' 'Docker daemon is not reachable' 'Start the Docker daemon and retry.'
+  fi
+
+  if [[ -d "${WORKSPACE}" ]]; then
+    record_preflight PASS 'Workspace' 'workspace path exists' 'Run the command from a valid workspace root or pass `--workspace`.'
+  else
+    record_preflight FAIL 'Workspace' 'workspace path does not exist' 'Run the command from a valid workspace root or pass `--workspace`.'
+  fi
+
+  if [[ -f "${projects_file}" && -s "${projects_file}" ]]; then
+    record_preflight PASS 'Projects' "${SUMMARY_PROJECT_COUNT} project(s) resolved" 'Adjust `--include`, `--exclude`, `--projects-file`, or the activity window.'
+  else
+    record_preflight FAIL 'Projects' 'no projects resolved after filtering' 'Adjust `--include`, `--exclude`, `--projects-file`, or the activity window.'
+  fi
+
+  record_preflight PASS 'Config render' 'effective config rendered successfully' 'Fix invalid CLI or environment settings and retry.'
+
+  if printf '%s\n' "${SUMMARY_ENABLED_PROVIDERS[@]}" | grep -qx 'codex'; then
+    if [[ -d "${HOME}/.codex" ]]; then
+      record_preflight PASS 'Codex auth' 'Codex auth material is present' 'Run `codex login` on the host first.'
+    else
+      record_preflight FAIL 'Codex auth' 'missing ~/.codex auth material' 'Run `codex login` on the host first.'
+    fi
+  fi
+
+  local gh_authenticated=0
+  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+    gh_authenticated=1
+  fi
+
+  if printf '%s\n' "${SUMMARY_ENABLED_PROVIDERS[@]}" | grep -qx 'copilot'; then
+    if [[ -d "${HOME}/.copilot" ]]; then
+      record_preflight PASS 'Copilot auth files' 'Copilot auth material is present' 'Set up Copilot auth on the host first.'
+    else
+      record_preflight FAIL 'Copilot auth files' 'missing ~/.copilot auth material' 'Set up Copilot auth on the host first.'
+    fi
+
+    if [[ "${gh_authenticated}" == "1" ]]; then
+      record_preflight PASS 'GitHub auth' 'GitHub CLI auth is valid for Copilot runs' 'Run `gh auth login` on the host first.'
+    else
+      record_preflight FAIL 'GitHub auth' 'GitHub CLI auth is required when Copilot is enabled' 'Run `gh auth login` on the host first.'
+    fi
+  else
+    if [[ "${gh_authenticated}" == "1" ]]; then
+      record_preflight WARN 'GitHub auth' 'GitHub CLI auth is available but optional for this run' 'No action needed unless you expect PR-capable workflows.'
+    else
+      record_preflight WARN 'GitHub auth' 'GitHub CLI auth is unavailable but optional while Copilot is disabled' 'Run `gh auth login` if you want future PR-capable workflows.'
+    fi
+  fi
+
+  local needs_ssh=0
+  local project
+  for project in "${SUMMARY_PROJECTS[@]}"; do
+    if project_uses_ssh_remote "${WORKSPACE}/${project}"; then
+      needs_ssh=1
+      break
+    fi
+  done
+
+  if [[ "${needs_ssh}" == "1" ]]; then
+    if [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}" ]]; then
+      record_preflight PASS 'SSH agent' 'SSH agent is available for SSH remotes' 'Start an ssh-agent and export SSH_AUTH_SOCK.'
+    else
+      record_preflight FAIL 'SSH agent' 'SSH remotes were detected but SSH_AUTH_SOCK is unavailable' 'Start an ssh-agent and export SSH_AUTH_SOCK.'
+    fi
+  else
+    if [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}" ]]; then
+      record_preflight WARN 'SSH agent' 'SSH agent is available but not required for the current project set' 'No action needed.'
+    else
+      record_preflight WARN 'SSH agent' 'No SSH remotes detected, so SSH agent access is optional' 'No action needed unless you switch to SSH remotes.'
+    fi
+  fi
+
+  if [[ "${PREFLIGHT_FAILED}" == "0" ]]; then
+    if ensure_image_current; then
+      if run_nightshift_native_validation "${rendered_config}" "${native_home}"; then
+        record_preflight PASS 'Nightshift dry-run' 'Nightshift doctor and nightshift run --dry-run succeeded' 'No action needed.'
+      else
+        local native_failure_detail
+        native_failure_detail="$(first_nonempty_line "${NIGHTSHIFT_NATIVE_VALIDATION_OUTPUT}" || true)"
+        [[ -n "${native_failure_detail}" ]] || native_failure_detail='Nightshift doctor or nightshift run --dry-run failed'
+        record_preflight FAIL 'Nightshift dry-run' "${native_failure_detail}" 'Run `nightshift-yolo version`, then inspect `nightshift doctor` and `nightshift run --dry-run` inside the image.'
+      fi
+    else
+      record_preflight FAIL 'Nightshift image' 'failed to build or refresh the Nightshift image for native validation' 'Check Docker build output and version resolution, then retry.'
+    fi
   fi
 }
 
-parse_common_args() {
+print_preflight_report() {
+  local overall='PASS'
+  if [[ "${PREFLIGHT_FAILED}" == "1" ]]; then
+    overall='FAIL'
+  elif [[ "${PREFLIGHT_WARNINGS}" == "1" ]]; then
+    overall='PASS (with warnings)'
+  fi
+
+  printf 'Preflight: %s\n' "${overall}"
+  local item status name detail fix
+  for item in "${PREFLIGHT_RESULTS[@]}"; do
+    IFS='|' read -r status name detail fix <<< "${item}"
+    printf '%s %s: %s\n' "${status}" "${name}" "${detail}"
+    if [[ -n "${fix}" ]]; then
+      printf '  Fix: %s\n' "${fix}"
+    fi
+  done
+
+  printf 'Effective settings:\n'
+  print_effective_summary "${WORKSPACE}" "$(target_config_path "${WORKSPACE}")" 'not written (preflight is side-effect free)'
+  printf 'Versions:\n'
+  print_versions
+}
+
+write_launch_state() {
+  local ws="$1"
+  local projects_src="$2"
+  local config_hash="$3"
+  local image_id="$4"
+  local state_file launch_projects_file
+  state_file="$(launch_state_path "${ws}")"
+  launch_projects_file="$(launch_projects_path "${ws}")"
+
+  mkdir -p "$(dirname "${state_file}")"
+  cp "${projects_src}" "${launch_projects_file}"
+
+  {
+    printf 'LAUNCH_WORKSPACE=%q\n' "${ws}"
+    printf 'LAUNCH_CONTAINER=%q\n' "$(container_name "${ws}")"
+    printf 'LAUNCH_AT=%q\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf 'LAUNCH_CONFIG_HASH=%q\n' "${config_hash}"
+    printf 'LAUNCH_IMAGE_REF=%q\n' "${IMAGE}"
+    printf 'LAUNCH_IMAGE_ID=%q\n' "${image_id}"
+    printf 'LAUNCH_BUDGET_MODE=%q\n' "${SUMMARY_BUDGET_MODE}"
+    printf 'LAUNCH_BUDGET_MAX_PERCENT=%q\n' "${SUMMARY_BUDGET_MAX_PERCENT}"
+    printf 'LAUNCH_BUDGET_RESERVE_PERCENT=%q\n' "${SUMMARY_BUDGET_RESERVE_PERCENT}"
+    printf 'LAUNCH_BUDGET_BILLING_MODE=%q\n' "${SUMMARY_BUDGET_BILLING_MODE}"
+    printf 'LAUNCH_BUDGET_CALIBRATE_ENABLED=%q\n' "${SUMMARY_BUDGET_CALIBRATE_ENABLED}"
+    printf 'LAUNCH_BUDGET_SNAPSHOT_INTERVAL=%q\n' "${SUMMARY_BUDGET_SNAPSHOT_INTERVAL}"
+    printf 'LAUNCH_PROVIDER_PREFERENCE=%q\n' "${SUMMARY_PROVIDER_PREFERENCE}"
+    printf 'LAUNCH_ENABLED_PROVIDERS=%q\n' "$(join_csv "${SUMMARY_ENABLED_PROVIDERS[@]}")"
+    printf 'LAUNCH_PROJECT_COUNT=%q\n' "${SUMMARY_PROJECT_COUNT}"
+  } > "${state_file}"
+}
+
+load_launch_state() {
+  local ws="$1"
+  local state_file
+  state_file="$(launch_state_path "${ws}")"
+  if [[ ! -f "${state_file}" ]]; then
+    return 1
+  fi
+  # shellcheck disable=SC1090
+  source "${state_file}"
+  return 0
+}
+
+compare_project_lists() {
+  local left="$1"
+  local right="$2"
+  if [[ ! -f "${left}" || ! -f "${right}" ]]; then
+    return 1
+  fi
+  cmp -s "${left}" "${right}"
+}
+
+wait_for_container_health() {
+  local container="$1"
+  local elapsed=0
+  while (( elapsed < 10 )); do
+    local status
+    status="$(docker container inspect --format '{{.State.Status}}' "${container}" 2>/dev/null || true)"
+    if [[ "${status}" == "exited" || "${status}" == "dead" ]]; then
+      printf 'Container exited immediately: %s\n' "${container}" >&2
+      printf 'Recent logs:\n' >&2
+      docker logs --tail 50 "${container}" >&2 || true
+      return 1
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  return 0
+}
+
+print_docker_run_command() {
+  local -a args=("$@")
+  printf 'Planned Docker command: '
+  printf '%q ' "${args[@]}"
+  printf '\n'
+}
+
+build_docker_args() {
+  local ws="$1"
+  local runtime_home="$2"
+  local container="$3"
+  local project_count="$4"
+  local ssh_sock
+  local max_projects_value="${MAX_PROJECTS}"
+  if [[ "${max_projects_value}" == "0" ]]; then
+    max_projects_value="${project_count}"
+  fi
+
+  local -a docker_args=(docker run --rm --name "${container}")
+  if [[ "${FOREGROUND}" == "0" ]]; then
+    docker_args+=(-d)
+  fi
+
+  docker_args+=(
+    -e "HOST_UID=$(id -u)"
+    -e "HOST_GID=$(id -g)"
+    -e "HOST_USER=$(id -un)"
+    -e "HOST_GROUP=$(id -gn)"
+    -e 'HOME=/home/nightshift'
+    -e "NIGHTSHIFT_YOLO_INTERVAL_SECONDS=${INTERVAL_SECONDS}"
+    -e "NIGHTSHIFT_YOLO_MAX_TASKS=${MAX_TASKS}"
+    -e "NIGHTSHIFT_YOLO_MAX_PROJECTS=${max_projects_value}"
+    -e "NIGHTSHIFT_YOLO_RUN_ONCE=${RUN_ONCE}"
+    -v "${ws}:/workspace"
+    -v "${runtime_home}:/home/nightshift"
+  )
+
+  if [[ -f "${HOME}/.gitconfig" ]]; then
+    docker_args+=(-v "${HOME}/.gitconfig:/home/nightshift/.gitconfig:ro")
+  fi
+  if [[ -d "${HOME}/.codex" ]]; then
+    docker_args+=(-v "${HOME}/.codex:/home/nightshift/.codex")
+  fi
+  if [[ -d "${HOME}/.copilot" ]]; then
+    docker_args+=(-v "${HOME}/.copilot:/home/nightshift/.copilot")
+  fi
+  if [[ -d "${HOME}/.config/gh" ]]; then
+    docker_args+=(-v "${HOME}/.config/gh:/home/nightshift/.config/gh")
+  fi
+  if [[ -n "${GH_TOKEN:-}" ]]; then
+    docker_args+=(-e GH_TOKEN)
+  fi
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    docker_args+=(-e GITHUB_TOKEN)
+  fi
+  if [[ -n "${OPENAI_API_KEY:-}" ]]; then
+    docker_args+=(-e OPENAI_API_KEY)
+  fi
+  if [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}" ]]; then
+    ssh_sock='/ssh-agent'
+    docker_args+=(-e "SSH_AUTH_SOCK=${ssh_sock}" -v "${SSH_AUTH_SOCK}:${ssh_sock}")
+  fi
+
+  if [[ -f "${HOME}/.ssh/known_hosts" || -f "${HOME}/.ssh/config" ]]; then
+    mkdir -p "${runtime_home}/.ssh"
+    if [[ -f "${HOME}/.ssh/known_hosts" ]]; then
+      cp "${HOME}/.ssh/known_hosts" "${runtime_home}/.ssh/known_hosts"
+    fi
+    if [[ -f "${HOME}/.ssh/config" ]]; then
+      cp "${HOME}/.ssh/config" "${runtime_home}/.ssh/config"
+    fi
+    docker_args+=(-v "${runtime_home}/.ssh:/home/nightshift/.ssh")
+  fi
+
+  docker_args+=("${IMAGE}" 'nightshift-yolo-loop')
+  printf '%s\0' "${docker_args[@]}"
+}
+
+build_validation_docker_args() {
+  local ws="$1"
+  local runtime_home="$2"
+  local ssh_sock
+
+  local -a docker_args=(
+    docker run --rm --entrypoint bash
+    -e 'HOME=/home/nightshift'
+    -v "${ws}:/workspace"
+    -v "${runtime_home}:/home/nightshift"
+  )
+
+  if [[ -d "${HOME}/.codex" ]]; then
+    docker_args+=(-v "${HOME}/.codex:/home/nightshift/.codex")
+  fi
+  if [[ -d "${HOME}/.copilot" ]]; then
+    docker_args+=(-v "${HOME}/.copilot:/home/nightshift/.copilot")
+  fi
+  if [[ -d "${HOME}/.config/gh" ]]; then
+    docker_args+=(-v "${HOME}/.config/gh:/home/nightshift/.config/gh")
+  fi
+  if [[ -n "${GH_TOKEN:-}" ]]; then
+    docker_args+=(-e GH_TOKEN)
+  fi
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    docker_args+=(-e GITHUB_TOKEN)
+  fi
+  if [[ -n "${OPENAI_API_KEY:-}" ]]; then
+    docker_args+=(-e OPENAI_API_KEY)
+  fi
+  if [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}" ]]; then
+    ssh_sock='/ssh-agent'
+    docker_args+=(-e "SSH_AUTH_SOCK=${ssh_sock}" -v "${SSH_AUTH_SOCK}:${ssh_sock}")
+  fi
+
+  if [[ -f "${HOME}/.ssh/known_hosts" || -f "${HOME}/.ssh/config" ]]; then
+    mkdir -p "${runtime_home}/.ssh"
+    if [[ -f "${HOME}/.ssh/known_hosts" ]]; then
+      cp "${HOME}/.ssh/known_hosts" "${runtime_home}/.ssh/known_hosts"
+    fi
+    if [[ -f "${HOME}/.ssh/config" ]]; then
+      cp "${HOME}/.ssh/config" "${runtime_home}/.ssh/config"
+    fi
+    docker_args+=(-v "${runtime_home}/.ssh:/home/nightshift/.ssh")
+  fi
+
+  docker_args+=(
+    "${IMAGE}"
+    -lc
+    'nightshift doctor && nightshift run --dry-run --yes --max-projects 1 --max-tasks 1'
+  )
+
+  printf '%s\0' "${docker_args[@]}"
+}
+
+run_nightshift_native_validation() {
+  local rendered_config="$1"
+  local native_home="$2"
+  local native_config_dir output
+  native_config_dir="${native_home}/.config/nightshift"
+  mkdir -p "${native_config_dir}"
+  cp "${rendered_config}" "${native_config_dir}/config.yaml"
+
+  local -a docker_args=()
+  while IFS= read -r -d '' item; do
+    docker_args+=("${item}")
+  done < <(build_validation_docker_args "${WORKSPACE}" "${native_home}")
+
+  output="$("${docker_args[@]}" 2>&1)"
+  NIGHTSHIFT_NATIVE_VALIDATION_OUTPUT="${output}"
+}
+
+parse_start_like_args() {
   while [[ "${#}" -gt 0 ]]; do
     case "${1}" in
       --workspace)
+        require_arg '--workspace' "${2:-}"
         WORKSPACE="${2}"
         shift 2
         ;;
       --days)
+        require_arg '--days' "${2:-}"
         DAYS="${2}"
         shift 2
         ;;
       --interval)
+        require_arg '--interval' "${2:-}"
         INTERVAL_SECONDS="${2}"
         shift 2
         ;;
       --max-tasks)
+        require_arg '--max-tasks' "${2:-}"
         MAX_TASKS="${2}"
         shift 2
         ;;
       --max-projects)
+        require_arg '--max-projects' "${2:-}"
         MAX_PROJECTS="${2}"
+        shift 2
+        ;;
+      --max-percent)
+        require_arg '--max-percent' "${2:-}"
+        MAX_PERCENT="${2}"
+        shift 2
+        ;;
+      --reserve-percent)
+        require_arg '--reserve-percent' "${2:-}"
+        RESERVE_PERCENT="${2}"
+        shift 2
+        ;;
+      --billing-mode)
+        require_arg '--billing-mode' "${2:-}"
+        BILLING_MODE="${2}"
+        shift 2
+        ;;
+      --calibrate)
+        CALIBRATE_FLAGS=$((CALIBRATE_FLAGS + 1))
+        CALIBRATE_ENABLED='true'
+        shift
+        ;;
+      --no-calibrate)
+        CALIBRATE_FLAGS=$((CALIBRATE_FLAGS + 1))
+        CALIBRATE_ENABLED='false'
+        shift
+        ;;
+      --snapshot-interval)
+        require_arg '--snapshot-interval' "${2:-}"
+        SNAPSHOT_INTERVAL="${2}"
+        shift 2
+        ;;
+      --projects-file)
+        require_arg '--projects-file' "${2:-}"
+        PROJECTS_FILE="${2}"
+        shift 2
+        ;;
+      --include)
+        require_arg '--include' "${2:-}"
+        if [[ "${INCLUDE_FLAGS_SET}" == "0" ]]; then
+          INCLUDE_PATHS=()
+          INCLUDE_FLAGS_SET=1
+        fi
+        INCLUDE_PATHS+=("${2}")
+        shift 2
+        ;;
+      --exclude)
+        require_arg '--exclude' "${2:-}"
+        if [[ "${EXCLUDE_FLAGS_SET}" == "0" ]]; then
+          EXCLUDE_PATHS=()
+          EXCLUDE_FLAGS_SET=1
+        fi
+        EXCLUDE_PATHS+=("${2}")
         shift 2
         ;;
       --codex)
@@ -154,211 +1146,264 @@ parse_common_args() {
         exit 0
         ;;
       *)
-        break
+        fatal "Unknown argument: ${1}"
         ;;
     esac
   done
-  printf '%s\n' "$@"
+
+  if (( CALIBRATE_FLAGS > 1 )); then
+    fatal 'Passing both --calibrate and --no-calibrate is invalid.'
+  fi
 }
 
-build_image() {
-  local build_cmd=(docker build -t "${IMAGE}" -f "${DOCKERFILE}" "${REPO_DIR}")
-  if [[ "${DRY_RUN}" == "1" ]]; then
-    printf 'DRY RUN: '
-    printf '%q ' "${build_cmd[@]}"
-    printf '\n'
-    return
-  fi
-  "${build_cmd[@]}"
+parse_workspace_only_args() {
+  while [[ "${#}" -gt 0 ]]; do
+    case "${1}" in
+      --workspace)
+        require_arg '--workspace' "${2:-}"
+        WORKSPACE="${2}"
+        shift 2
+        ;;
+      --help|-h)
+        usage
+        exit 0
+        ;;
+      *)
+        fatal "Unknown argument: ${1}"
+        ;;
+    esac
+  done
 }
 
-generate_config() {
-  local ws="$1"
-  local state_dir runtime_home config_dir config_file projects_file
-  local generator_args
-  state_dir="$(workspace_state_dir "${ws}")"
-  runtime_home="${state_dir}/home"
-  config_dir="${runtime_home}/.config/nightshift"
-  config_file="${config_dir}/config.yaml"
-  projects_file="${state_dir}/active-projects.tsv"
-
-  mkdir -p "${config_dir}"
-
-  generator_args=(
-    --workspace "${ws}"
-    --days "${DAYS}"
-    --output "${config_file}"
-    --projects-output "${projects_file}"
-  )
-
-  if [[ "${PROVIDER_FLAGS_SET}" == "1" ]]; then
-    if [[ "${ENABLE_CODEX}" == "1" ]]; then
-      generator_args+=(--codex)
-    fi
-    if [[ "${ENABLE_COPILOT}" == "1" ]]; then
-      generator_args+=(--copilot)
-    fi
-  fi
-
-  "${GENERATOR}" \
-    "${generator_args[@]}"
-
-  printf '%s\n' "${config_file}"
+parse_logs_args() {
+  while [[ "${#}" -gt 0 ]]; do
+    case "${1}" in
+      --workspace)
+        require_arg '--workspace' "${2:-}"
+        WORKSPACE="${2}"
+        shift 2
+        ;;
+      --help|-h)
+        usage
+        exit 0
+        ;;
+      *)
+        LOG_ARGS=("$@")
+        return
+        ;;
+    esac
+  done
 }
 
-count_projects() {
-  local projects_file="$1"
-  if [[ ! -f "${projects_file}" ]]; then
-    printf '0\n'
-    return
-  fi
-  wc -l < "${projects_file}" | tr -d ' '
+config_cmd() {
+  WORKSPACE="$(resolve_workspace "${WORKSPACE}")"
+  local target_path tmp_dir render_path projects_path summary_path
+  target_path="$(target_config_path "${WORKSPACE}")"
+  tmp_dir="$(mktemp -d)"
+  trap "rm -rf '${tmp_dir}'" RETURN
+  render_path="${tmp_dir}/config.yaml"
+  projects_path="${tmp_dir}/projects.txt"
+  summary_path="${tmp_dir}/summary.env"
+
+  generate_rendered_config "${render_path}" "${projects_path}" "${summary_path}"
+  load_summary "${summary_path}"
+
+  print_effective_summary "${WORKSPACE}" "${target_path}" 'not written (config is side-effect free)'
+  printf 'Rendered config:\n'
+  cat "${render_path}"
 }
 
-print_config_summary() {
-  local ws="$1"
-  local state_dir projects_file count
-  state_dir="$(workspace_state_dir "${ws}")"
-  projects_file="${state_dir}/active-projects.tsv"
-  count="$(count_projects "${projects_file}")"
+preflight_cmd() {
+  WORKSPACE="$(resolve_workspace "${WORKSPACE}")"
+  local tmp_dir render_path projects_path summary_path
+  tmp_dir="$(mktemp -d)"
+  trap "rm -rf '${tmp_dir}'" RETURN
+  render_path="${tmp_dir}/config.yaml"
+  projects_path="${tmp_dir}/projects.txt"
+  summary_path="${tmp_dir}/summary.env"
 
-  printf 'Workspace: %s\n' "${ws}"
-  printf 'Active projects window: last %s days\n' "${DAYS}"
-  if [[ "${PROVIDER_FLAGS_SET}" == "1" ]]; then
-    printf 'Providers:'
-    [[ "${ENABLE_CODEX}" == "1" ]] && printf ' codex'
-    [[ "${ENABLE_COPILOT}" == "1" ]] && printf ' copilot'
-    printf '\n'
-  else
-    printf 'Providers: codex copilot\n'
-  fi
-  printf 'Active projects: %s\n' "${count}"
-  if [[ -f "${projects_file}" ]]; then
-    cat "${projects_file}"
+  generate_rendered_config "${render_path}" "${projects_path}" "${summary_path}"
+  load_summary "${summary_path}"
+  run_preflight_checks "${projects_path}" "${render_path}" "${tmp_dir}/native-home"
+  print_preflight_report
+
+  if [[ "${PREFLIGHT_FAILED}" == "1" ]]; then
+    exit 1
   fi
 }
 
 start_cmd() {
-  local ws="$1"
-  local ws_name state_dir runtime_home container ssh_sock config_file projects_file project_count
-  ws="$(cd "${ws}" && pwd)"
-  state_dir="$(workspace_state_dir "${ws}")"
+  WORKSPACE="$(resolve_workspace "${WORKSPACE}")"
+  local target_path target_projects state_dir runtime_home config_dir tmp_dir render_path projects_path summary_path
+  target_path="$(target_config_path "${WORKSPACE}")"
+  target_projects="$(target_projects_path "${WORKSPACE}")"
+  state_dir="$(workspace_state_dir "${WORKSPACE}")"
   runtime_home="${state_dir}/home"
-  container="$(container_name "${ws}")"
-  config_file="$(generate_config "${ws}")"
-  projects_file="${state_dir}/active-projects.tsv"
-  project_count="$(count_projects "${projects_file}")"
+  config_dir="$(dirname "${target_path}")"
 
-  if [[ "${project_count}" == "0" ]]; then
-    echo "No active git repos found under ${ws} in the last ${DAYS} days." >&2
-    exit 1
-  fi
+  tmp_dir="$(mktemp -d)"
+  trap "rm -rf '${tmp_dir}'" RETURN
+  render_path="${tmp_dir}/config.yaml"
+  projects_path="${tmp_dir}/projects.txt"
+  summary_path="${tmp_dir}/summary.env"
 
-  if [[ "${MAX_PROJECTS}" == "0" ]]; then
-    MAX_PROJECTS="${project_count}"
-  fi
-
-  ensure_docker
-
-  if [[ "${REBUILD}" == "1" || "${DRY_RUN}" == "1" ]]; then
-    build_image
-  elif [[ "${DRY_RUN}" != "1" ]] && ! docker image inspect "${IMAGE}" >/dev/null 2>&1; then
-    build_image
-  fi
-
-  mkdir -p "${runtime_home}"
-
-  local docker_args=(docker run --rm --name "${container}")
-  if [[ "${FOREGROUND}" == "0" ]]; then
-    docker_args+=(-d)
-  fi
-
-  docker_args+=(
-    -e "HOST_UID=$(id -u)"
-    -e "HOST_GID=$(id -g)"
-    -e "HOST_USER=$(id -un)"
-    -e "HOST_GROUP=$(id -gn)"
-    -e "HOME=/home/nightshift"
-    -e "NIGHTSHIFT_YOLO_INTERVAL_SECONDS=${INTERVAL_SECONDS}"
-    -e "NIGHTSHIFT_YOLO_MAX_TASKS=${MAX_TASKS}"
-    -e "NIGHTSHIFT_YOLO_MAX_PROJECTS=${MAX_PROJECTS}"
-    -e "NIGHTSHIFT_YOLO_RUN_ONCE=${RUN_ONCE}"
-    -v "${ws}:/workspace"
-    -v "${runtime_home}:/home/nightshift"
-  )
-
-  if [[ -f "${HOME}/.gitconfig" ]]; then
-    docker_args+=(-v "${HOME}/.gitconfig:/home/nightshift/.gitconfig:ro")
-  fi
-
-  if [[ -d "${HOME}/.codex" ]]; then
-    docker_args+=(-v "${HOME}/.codex:/home/nightshift/.codex")
-  fi
-
-  if [[ -d "${HOME}/.copilot" ]]; then
-    docker_args+=(-v "${HOME}/.copilot:/home/nightshift/.copilot")
-  fi
-
-  if [[ -d "${HOME}/.config/gh" ]]; then
-    docker_args+=(-v "${HOME}/.config/gh:/home/nightshift/.config/gh")
-  fi
-
-  if [[ -n "${GH_TOKEN:-}" ]]; then
-    docker_args+=(-e GH_TOKEN)
-  fi
-
-  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-    docker_args+=(-e GITHUB_TOKEN)
-  fi
-
-  if [[ -n "${OPENAI_API_KEY:-}" ]]; then
-    docker_args+=(-e OPENAI_API_KEY)
-  fi
-
-  if [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}" ]]; then
-    ssh_sock="/ssh-agent"
-    docker_args+=(-e "SSH_AUTH_SOCK=${ssh_sock}" -v "${SSH_AUTH_SOCK}:${ssh_sock}")
-  fi
-
-  if [[ -f "${HOME}/.ssh/known_hosts" || -f "${HOME}/.ssh/config" ]]; then
-    mkdir -p "${runtime_home}/.ssh"
-    if [[ -f "${HOME}/.ssh/known_hosts" ]]; then
-      cp "${HOME}/.ssh/known_hosts" "${runtime_home}/.ssh/known_hosts"
-    fi
-    if [[ -f "${HOME}/.ssh/config" ]]; then
-      cp "${HOME}/.ssh/config" "${runtime_home}/.ssh/config"
-    fi
-    docker_args+=(-v "${runtime_home}/.ssh:/home/nightshift/.ssh")
-  fi
-
-  docker_args+=("${IMAGE}" "nightshift-yolo-loop")
+  generate_rendered_config "${render_path}" "${projects_path}" "${summary_path}"
+  load_summary "${summary_path}"
 
   if [[ "${DRY_RUN}" == "1" ]]; then
-    printf 'Generated config: %s\n' "${config_file}"
-    print_config_summary "${ws}"
-    printf 'DRY RUN: '
-    printf '%q ' "${docker_args[@]}"
-    printf '\n'
+    local container dry_runtime_home
+    container="$(container_name "${WORKSPACE}")"
+    dry_runtime_home="${tmp_dir}/home"
+    print_effective_summary "${WORKSPACE}" "${target_path}" 'not written (start --dry-run is side-effect free)'
+    printf 'Rendered config:\n'
+    cat "${render_path}"
+    local -a dry_docker_args=()
+    while IFS= read -r -d '' item; do
+      dry_docker_args+=("${item}")
+    done < <(build_docker_args "${WORKSPACE}" "${dry_runtime_home}" "${container}" "${SUMMARY_PROJECT_COUNT}")
+    print_docker_run_command "${dry_docker_args[@]}"
     return
   fi
 
+  run_preflight_checks "${projects_path}" "${render_path}" "${tmp_dir}/native-home"
+  if [[ "${PREFLIGHT_FAILED}" == "1" ]]; then
+    print_preflight_report
+    exit 1
+  fi
+  if [[ "${PREFLIGHT_WARNINGS}" == "1" ]]; then
+    printf 'Preflight warnings:\n'
+    local warning
+    for warning in "${PREFLIGHT_WARNING_LINES[@]}"; do
+      printf '  - %s\n' "${warning}"
+    done
+  fi
+
+  ensure_image_current || fatal 'Failed to build or refresh the Nightshift image.'
+
+  mkdir -p "${config_dir}" "$(dirname "${target_projects}")" "${runtime_home}"
+  cp "${render_path}" "${target_path}"
+  cp "${projects_path}" "${target_projects}"
+
+  local container
+  container="$(container_name "${WORKSPACE}")"
   if docker container inspect "${container}" >/dev/null 2>&1; then
     docker rm -f "${container}" >/dev/null
   fi
 
-  "${docker_args[@]}"
+  local -a docker_args=()
+  while IFS= read -r -d '' item; do
+    docker_args+=("${item}")
+  done < <(build_docker_args "${WORKSPACE}" "${runtime_home}" "${container}" "${SUMMARY_PROJECT_COUNT}")
 
-  if [[ "${FOREGROUND}" == "0" ]]; then
-    printf 'Started %s\n' "${container}"
+  if [[ "${FOREGROUND}" == "1" ]]; then
+    print_effective_summary "${WORKSPACE}" "${target_path}" 'written'
+    "${docker_args[@]}"
+    return
+  fi
+
+  "${docker_args[@]}" >/dev/null
+
+  if ! wait_for_container_health "${container}"; then
+    exit 1
+  fi
+
+  write_launch_state "${WORKSPACE}" "${projects_path}" "$(file_sha256 "${target_path}")" "$(selected_image_id)"
+  printf 'Started %s\n' "${container}"
+  print_effective_summary "${WORKSPACE}" "${target_path}" 'written'
+}
+
+status_cmd() {
+  WORKSPACE="$(resolve_workspace "${WORKSPACE}")"
+  local target_path container generated_exists docker_status current_tmp current_render current_projects current_summary current_hash current_image_id drift='none'
+  target_path="$(target_config_path "${WORKSPACE}")"
+  container="$(container_name "${WORKSPACE}")"
+  generated_exists='no'
+  [[ -f "${target_path}" ]] && generated_exists='yes'
+
+  if docker_cli_available && docker_daemon_available; then
+    docker_status="$(docker container inspect --format '{{.State.Status}}' "${container}" 2>/dev/null || true)"
+    [[ -n "${docker_status}" ]] || docker_status='not found'
+    current_image_id="$(selected_image_id)"
+  elif docker_cli_available; then
+    docker_status='docker daemon unreachable'
+    current_image_id=''
+  else
+    docker_status='docker unavailable'
+    current_image_id=''
+  fi
+
+  current_tmp="$(mktemp -d)"
+  trap "rm -rf '${current_tmp}'" RETURN
+  current_render="${current_tmp}/config.yaml"
+  current_projects="${current_tmp}/projects.txt"
+  current_summary="${current_tmp}/summary.env"
+  generate_rendered_config "${current_render}" "${current_projects}" "${current_summary}"
+  current_hash="$(file_sha256 "${current_render}")"
+  load_summary "${current_summary}"
+
+  printf 'Workspace: %s\n' "${WORKSPACE}"
+  printf 'Container: %s\n' "${container}"
+  printf 'Container status: %s\n' "${docker_status}"
+  printf 'Generated config path: %s\n' "${target_path}"
+  printf 'Last generated config exists: %s\n' "${generated_exists}"
+
+  if load_launch_state "${WORKSPACE}"; then
+    printf 'Last successful launch: %s\n' "${LAUNCH_AT}"
+    printf 'Providers: %s\n' "${LAUNCH_ENABLED_PROVIDERS//,/, }"
+    printf 'Provider preference: %s\n' "${LAUNCH_PROVIDER_PREFERENCE//,/, }"
+    printf 'Budget: mode=%s max=%s reserve=%s billing=%s calibrate=%s snapshot=%s\n' \
+      "${LAUNCH_BUDGET_MODE}" \
+      "${LAUNCH_BUDGET_MAX_PERCENT}%" \
+      "${LAUNCH_BUDGET_RESERVE_PERCENT}%" \
+      "${LAUNCH_BUDGET_BILLING_MODE}" \
+      "${LAUNCH_BUDGET_CALIBRATE_ENABLED}" \
+      "${LAUNCH_BUDGET_SNAPSHOT_INTERVAL}"
+    printf 'Active projects: %s\n' "${LAUNCH_PROJECT_COUNT}"
+    printf 'Launch-time project list:\n'
+    if [[ -s "$(launch_projects_path "${WORKSPACE}")" ]]; then
+      while IFS= read -r project || [[ -n "${project}" ]]; do
+        printf '  - %s\n' "${project}"
+      done < "$(launch_projects_path "${WORKSPACE}")"
+    else
+      printf '  - none\n'
+    fi
+
+    drift='none'
+    if [[ "${LAUNCH_CONFIG_HASH}" != "${current_hash}" ]]; then
+      append_drift 'config'
+    fi
+    if [[ "${LAUNCH_PROVIDER_PREFERENCE}" != "${SUMMARY_PROVIDER_PREFERENCE}" || "${LAUNCH_ENABLED_PROVIDERS}" != "$(join_csv "${SUMMARY_ENABLED_PROVIDERS[@]}")" ]]; then
+      append_drift 'providers'
+    fi
+    if [[ "${LAUNCH_BUDGET_MODE}|${LAUNCH_BUDGET_MAX_PERCENT}|${LAUNCH_BUDGET_RESERVE_PERCENT}|${LAUNCH_BUDGET_BILLING_MODE}|${LAUNCH_BUDGET_CALIBRATE_ENABLED}|${LAUNCH_BUDGET_SNAPSHOT_INTERVAL}" != "${SUMMARY_BUDGET_MODE}|${SUMMARY_BUDGET_MAX_PERCENT}|${SUMMARY_BUDGET_RESERVE_PERCENT}|${SUMMARY_BUDGET_BILLING_MODE}|${SUMMARY_BUDGET_CALIBRATE_ENABLED}|${SUMMARY_BUDGET_SNAPSHOT_INTERVAL}" ]]; then
+      append_drift 'budget'
+    fi
+    if ! compare_project_lists "$(launch_projects_path "${WORKSPACE}")" "${current_projects}"; then
+      append_drift 'projects'
+    fi
+    if [[ -n "${LAUNCH_IMAGE_ID:-}" && -n "${current_image_id}" && "${LAUNCH_IMAGE_ID}" != "${current_image_id}" ]]; then
+      append_drift 'image'
+    fi
+
+    printf 'Drift: %s\n' "${drift}"
+    if [[ "${drift}" != 'none' ]]; then
+      printf 'Current would-be values:\n'
+      print_effective_summary "${WORKSPACE}" "${target_path}" 'not written (status comparison only)'
+      printf 'Current config hash: %s\n' "${current_hash}"
+    fi
+  else
+    printf 'Last successful launch: none recorded\n'
+    print_effective_summary "${WORKSPACE}" "${target_path}" 'not written (status comparison only)'
   fi
 }
 
 stop_cmd() {
-  local ws="$1"
+  WORKSPACE="$(resolve_workspace "${WORKSPACE}")"
+  if ! docker_cli_available || ! docker_daemon_available; then
+    fatal 'Docker is required to stop the runner.'
+  fi
   local container
-  ws="$(cd "${ws}" && pwd)"
-  container="$(container_name "${ws}")"
-  ensure_docker
+  container="$(container_name "${WORKSPACE}")"
   if docker container inspect "${container}" >/dev/null 2>&1; then
     docker rm -f "${container}" >/dev/null
     printf 'Stopped %s\n' "${container}"
@@ -367,32 +1412,12 @@ stop_cmd() {
   fi
 }
 
-status_cmd() {
-  local ws="$1"
-  local container
-  ws="$(cd "${ws}" && pwd)"
-  container="$(container_name "${ws}")"
-  ensure_docker
-  docker ps -a --filter "name=^${container}$"
-}
-
 logs_cmd() {
-  local ws="$1"
-  shift
-  local container
-  ws="$(cd "${ws}" && pwd)"
-  container="$(container_name "${ws}")"
-  ensure_docker
-  docker logs "$@" "${container}"
-}
-
-config_cmd() {
-  local ws="$1"
-  ws="$(cd "${ws}" && pwd)"
-  local config_file
-  config_file="$(generate_config "${ws}")"
-  printf '%s\n' "${config_file}"
-  print_config_summary "${ws}"
+  WORKSPACE="$(resolve_workspace "${WORKSPACE}")"
+  if ! docker_cli_available || ! docker_daemon_available; then
+    fatal 'Docker is required to read runner logs.'
+  fi
+  docker logs "${LOG_ARGS[@]}" "$(container_name "${WORKSPACE}")"
 }
 
 main() {
@@ -405,35 +1430,37 @@ main() {
 
   case "${cmd}" in
     start)
-      parse_common_args "$@" >/dev/null
-      start_cmd "${WORKSPACE}"
+      parse_start_like_args "$@"
+      start_cmd
       ;;
-    stop)
-      parse_common_args "$@" >/dev/null
-      stop_cmd "${WORKSPACE}"
-      ;;
-    status)
-      parse_common_args "$@" >/dev/null
-      status_cmd "${WORKSPACE}"
-      ;;
-    logs)
-      parse_common_args "$@" >/dev/null
-      logs_cmd "${WORKSPACE}"
+    preflight)
+      parse_start_like_args "$@"
+      preflight_cmd
       ;;
     config)
-      parse_common_args "$@" >/dev/null
-      config_cmd "${WORKSPACE}"
+      parse_start_like_args "$@"
+      config_cmd
+      ;;
+    status)
+      parse_workspace_only_args "$@"
+      status_cmd
+      ;;
+    stop)
+      parse_workspace_only_args "$@"
+      stop_cmd
+      ;;
+    logs)
+      parse_logs_args "$@"
+      logs_cmd
       ;;
     version|--version)
-      version
+      print_versions
       ;;
     help|--help|-h)
       usage
       ;;
     *)
-      echo "Unknown command: ${cmd}" >&2
-      usage >&2
-      exit 1
+      fatal "Unknown command: ${cmd}"
       ;;
   esac
 }

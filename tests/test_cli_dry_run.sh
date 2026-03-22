@@ -2,34 +2,28 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${ROOT}/tests/helpers.sh"
+
 WORKDIR="$(mktemp -d)"
 TEST_HOME="$(mktemp -d)"
 trap 'rm -rf "${WORKDIR}" "${TEST_HOME}"' EXIT
 
 export HOME="${TEST_HOME}"
+export XDG_STATE_HOME="${WORKDIR}/state"
 
-mkdir -p "${HOME}/.codex"
-mkdir -p "${HOME}/.copilot"
-mkdir -p "${HOME}/.config/gh"
-mkdir -p "${HOME}/.ssh"
-touch "${HOME}/.gitconfig"
-touch "${HOME}/.ssh/config"
-touch "${HOME}/.ssh/known_hosts"
+mkdir -p "${HOME}/.codex" "${HOME}/.copilot" "${HOME}/.config/gh" "${HOME}/.ssh"
+touch "${HOME}/.gitconfig" "${HOME}/.ssh/config" "${HOME}/.ssh/known_hosts"
 
-git init -q "${WORKDIR}/active"
-git -C "${WORKDIR}/active" config user.name "test"
-git -C "${WORKDIR}/active" config user.email "test@example.com"
-printf 'x\n' > "${WORKDIR}/active/README.md"
-git -C "${WORKDIR}/active" add README.md
-recent="$(node -e "const d=new Date(Date.now()-5*24*60*60*1000); process.stdout.write(d.toISOString());")"
-GIT_AUTHOR_DATE="${recent}" GIT_COMMITTER_DATE="${recent}" git -C "${WORKDIR}/active" commit -q -m init
+make_repo "${WORKDIR}/active" "$(recent_iso 5)"
 
-output="$("${ROOT}/bin/nightshift-yolo" start --workspace "${WORKDIR}" --days 45 --copilot --dry-run)"
+output="$(${ROOT}/bin/nightshift-yolo start --workspace "${WORKDIR}" --copilot --dry-run)"
 
-printf '%s\n' "${output}" | grep -q 'Generated config:'
-printf '%s\n' "${output}" | grep -q 'Active projects: 1'
-printf '%s\n' "${output}" | grep -q 'Providers: copilot'
-printf '%s\n' "${output}" | grep -q 'docker run'
-printf '%s\n' "${output}" | grep -q '/.copilot:/home/nightshift/.copilot'
-printf '%s\n' "${output}" | grep -q '/.config/gh:/home/nightshift/.config/gh'
-printf '%s\n' "${output}" | grep -q '/home/nightshift/.ssh'
+assert_contains "${output}" 'Providers: copilot'
+assert_contains "${output}" 'Provider preference: copilot'
+assert_contains "${output}" 'Budget: mode=daily max=80% reserve=20% billing=subscription calibrate=true snapshot=30m'
+assert_contains "${output}" 'Generated config status: not written (start --dry-run is side-effect free)'
+assert_contains "${output}" 'Active projects: 1'
+assert_contains "${output}" 'Planned Docker command: docker run'
+assert_contains "${output}" '/.copilot:/home/nightshift/.copilot'
+assert_contains "${output}" '/.config/gh:/home/nightshift/.config/gh'
+assert_contains "${output}" '/home/nightshift/.ssh'

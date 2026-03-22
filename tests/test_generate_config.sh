@@ -2,42 +2,77 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${ROOT}/tests/helpers.sh"
+
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "${WORKDIR}"' EXIT
 
-make_repo() {
-  local path="$1"
-  local when="$2"
-  mkdir -p "${path}"
-  git init -q "${path}"
-  git -C "${path}" config user.name "test"
-  git -C "${path}" config user.email "test@example.com"
-  printf '%s\n' "${path}" > "${path}/README.md"
-  git -C "${path}" add README.md
-  GIT_AUTHOR_DATE="${when}" GIT_COMMITTER_DATE="${when}" git -C "${path}" commit -q -m "init"
-}
-
-recent_a="$(node -e "const d=new Date(Date.now()-10*24*60*60*1000); process.stdout.write(d.toISOString());")"
-recent_b="$(node -e "const d=new Date(Date.now()-20*24*60*60*1000); process.stdout.write(d.toISOString());")"
-stale="$(node -e "const d=new Date(Date.now()-90*24*60*60*1000); process.stdout.write(d.toISOString());")"
-
-make_repo "${WORKDIR}/active-a" "${recent_a}"
-make_repo "${WORKDIR}/active-b" "${recent_b}"
-make_repo "${WORKDIR}/stale" "${stale}"
+make_repo "${WORKDIR}/active-a" "$(recent_iso 10)"
+make_repo "${WORKDIR}/active-b" "$(recent_iso 20)"
+make_repo "${WORKDIR}/stale" "$(recent_iso 90)"
+mkdir -p "${WORKDIR}/active-a/subdir" "${WORKDIR}/active-b/subdir"
 
 OUT="${WORKDIR}/config.yaml"
-TSV="${WORKDIR}/projects.tsv"
-"${ROOT}/scripts/generate-config.sh" --workspace "${WORKDIR}" --days 45 --output "${OUT}" --projects-output "${TSV}"
+PROJECTS="${WORKDIR}/projects.txt"
+SUMMARY="${WORKDIR}/summary.env"
 
-grep -q '/active-a' "${OUT}"
-grep -q '/active-b' "${OUT}"
-! grep -q '/stale' "${OUT}"
-grep -q 'data_path: "~/.codex"' "${OUT}"
-grep -q 'data_path: "~/.copilot"' "${OUT}"
-grep -q $'^.*/active-a\t' "${TSV}"
-grep -q $'^.*/active-b\t' "${TSV}"
+"${ROOT}/scripts/generate-config.sh" \
+  --workspace "${WORKDIR}" \
+  --days 45 \
+  --output "${OUT}" \
+  --projects-output "${PROJECTS}" \
+  --summary-output "${SUMMARY}"
 
-COPILOT_ONLY="${WORKDIR}/copilot-only.yaml"
-"${ROOT}/scripts/generate-config.sh" --workspace "${WORKDIR}" --days 45 --output "${COPILOT_ONLY}" --copilot
-grep -q 'data_path: "~/.copilot"' "${COPILOT_ONLY}"
-! grep -q 'data_path: "~/.codex"' "${COPILOT_ONLY}"
+default_config="$(<"${OUT}")"
+default_projects="$(<"${PROJECTS}")"
+default_summary="$(<"${SUMMARY}")"
+
+assert_contains "${default_config}" 'max_percent: 80'
+assert_contains "${default_config}" 'reserve_percent: 20'
+assert_contains "${default_config}" 'billing_mode: subscription'
+assert_contains "${default_config}" 'calibrate_enabled: true'
+assert_contains "${default_config}" 'snapshot_interval: 30m'
+assert_contains "${default_config}" '    - codex'
+assert_contains "${default_config}" '    - copilot'
+assert_contains "${default_projects}" 'active-a'
+assert_contains "${default_projects}" 'active-b'
+assert_not_contains "${default_projects}" 'stale'
+assert_contains "${default_summary}" 'provider_preference=codex,copilot'
+assert_contains "${default_summary}" 'project_count=2'
+
+manifest="${WORKDIR}/projects.txt.manifest"
+cat > "${manifest}" <<EOF
+# curated projects
+active-b/subdir
+
+EOF
+
+filtered_out="${WORKDIR}/filtered.yaml"
+filtered_projects="${WORKDIR}/filtered-projects.txt"
+"${ROOT}/scripts/generate-config.sh" \
+  --workspace "${WORKDIR}" \
+  --days 45 \
+  --output "${filtered_out}" \
+  --projects-output "${filtered_projects}" \
+  --projects-file "${manifest}" \
+  --include active-a/subdir \
+  --exclude active-b \
+  --copilot
+
+filtered_config="$(<"${filtered_out}")"
+filtered_list="$(<"${filtered_projects}")"
+assert_contains "${filtered_config}" 'data_path: "~/.copilot"'
+assert_not_contains "${filtered_config}" 'data_path: "~/.codex"'
+assert_contains "${filtered_list}" 'active-a'
+assert_not_contains "${filtered_list}" 'active-b'
+
+set +e
+invalid_output="$("${ROOT}/scripts/generate-config.sh" --workspace "${WORKDIR}" --output "${WORKDIR}/invalid.yaml" --max-percent 90 --reserve-percent 20 2>&1)"
+invalid_status=$?
+set -e
+
+if [[ "${invalid_status}" == "0" ]]; then
+  echo 'Expected invalid budget settings to fail.' >&2
+  exit 1
+fi
+assert_contains "${invalid_output}" 'must not exceed 100'
