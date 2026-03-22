@@ -53,7 +53,7 @@ Rules:
 - `scope` is optional and should stay lowercase, for example `cli`, `docs`, or `docker/run-loop`
 - `subject` should be specific, stay under 73 characters, and not end with a period
 - vague summaries like `wip`, `update`, or `misc` are rejected
-- merge, revert, `fixup!`, and `squash!` commits are allowed as-is
+- merge, revert, `fixup!`, and `squash!` commits are allowed when they still include a non-empty summary
 
 Examples:
 
@@ -69,6 +69,7 @@ Invalid examples:
 update README
 feat(cli) add hook installer
 docs: update.
+fixup!
 ```
 
 To enable validation in your local checkout, run:

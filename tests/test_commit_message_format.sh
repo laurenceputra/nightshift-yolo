@@ -46,6 +46,11 @@ assert_valid "with-body-and-comments" $'test(cli): cover validator edge cases\n\
 
 assert_invalid "missing-prefix" "update README" "use type(scope): subject"
 assert_invalid "missing-colon" "feat(cli) add commit hook installer" "use type(scope): subject"
+assert_invalid "blank-subject" "feat:      " "subject must include non-whitespace text"
 assert_invalid "vague-subject" "chore: update" "subject is too vague"
 assert_invalid "trailing-period" "docs: explain local hook setup." "should not end with a period"
 assert_invalid "long-subject" "feat(cli): this subject line is intentionally much too long for the validator to allow through safely" "72 characters or fewer"
+assert_invalid "merge-without-summary" "Merge " "exception commits must include non-whitespace text"
+assert_invalid "revert-without-summary" "Revert " "exception commits must include non-whitespace text"
+assert_invalid "fixup-without-summary" "fixup! " "exception commits must include non-whitespace text"
+assert_invalid "squash-without-summary" "squash! " "exception commits must include non-whitespace text"

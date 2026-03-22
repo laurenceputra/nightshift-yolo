@@ -29,6 +29,13 @@ fail() {
   exit 1
 }
 
+trim_whitespace() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "${value}"
+}
+
 if [[ $# -ne 1 ]]; then
   printf 'Usage: %s <commit-message-file>\n' "${0##*/}" >&2
   exit 1
@@ -53,9 +60,21 @@ if [[ -z "${summary_line}" ]]; then
   fail "commit summary is empty"
 fi
 
-if [[ "${summary_line}" =~ ^Merge[[:space:]] ]] \
-  || [[ "${summary_line}" =~ ^Revert[[:space:]] ]] \
-  || [[ "${summary_line}" =~ ^(fixup|squash)\!\  ]]; then
+exception_subject=""
+matched_exception=0
+
+if [[ "${summary_line}" =~ ^(Merge|Revert)[[:space:]]+(.*)$ ]]; then
+  exception_subject="${BASH_REMATCH[2]}"
+  matched_exception=1
+elif [[ "${summary_line}" =~ ^(fixup|squash)\![[:space:]]+(.*)$ ]]; then
+  exception_subject="${BASH_REMATCH[2]}"
+  matched_exception=1
+fi
+
+if (( matched_exception )); then
+  if [[ -z "$(trim_whitespace "${exception_subject}")" ]]; then
+    fail "exception commits must include non-whitespace text after the prefix"
+  fi
   exit 0
 fi
 
@@ -66,8 +85,13 @@ if ! [[ "${summary_line}" =~ ^(${allowed_types})(\([a-z0-9][a-z0-9._/-]*\))?(!)?
 fi
 
 subject="${summary_line#*: }"
-subject_length="${#subject}"
-normalized_subject="$(printf '%s' "${subject}" | tr '[:upper:]' '[:lower:]')"
+trimmed_subject="$(trim_whitespace "${subject}")"
+subject_length="${#trimmed_subject}"
+normalized_subject="$(printf '%s' "${trimmed_subject}" | tr '[:upper:]' '[:lower:]')"
+
+if [[ -z "${trimmed_subject}" ]]; then
+  fail "subject must include non-whitespace text"
+fi
 
 if (( subject_length < 5 )); then
   fail "subject must be at least 5 characters"
@@ -77,7 +101,7 @@ if (( subject_length > 72 )); then
   fail "subject must be 72 characters or fewer"
 fi
 
-if [[ "${subject}" == *. ]]; then
+if [[ "${trimmed_subject}" == *. ]]; then
   fail "subject should not end with a period"
 fi
 
