@@ -12,10 +12,15 @@ budget:
 providers:
   preference:
     - codex
+    - copilot
   codex:
     enabled: true
     data_path: "~/.codex"
     dangerously_bypass_approvals_and_sandbox: true
+  copilot:
+    enabled: true
+    data_path: "~/.copilot"
+    dangerously_skip_permissions: true
 
 tasks:
   disabled:
@@ -25,8 +30,8 @@ projects:
   - path: /workspace/codex_yolo
   - path: /workspace/copilot_yolo
   - path: /workspace/goal-portfolio-viewer
+  - path: /workspace/nightshift
   - path: /workspace/opencode_web_session
   - path: /workspace/opencode_web_yolo
   - path: /workspace/sg-cc-mile-subcaps-limits-viewer
   - path: /workspace/stocks
-
