@@ -22,6 +22,67 @@ Run from this repo:
 
 If `~/.local/bin` is on your `PATH`, this installs `nightshift-yolo`.
 
+`./install.sh` also enables repo-local git hooks for this checkout by pointing `core.hooksPath` at `.githooks/`. That keeps commit-message enforcement local to this repository instead of changing your global git configuration.
+
+## Commit message format
+
+This repo standardizes future commits with a lightweight Conventional Commits-style summary. Existing history is not rewritten.
+
+Use one of these forms:
+
+```text
+type(scope): subject
+type: subject
+```
+
+Allowed types:
+
+- `build`
+- `chore`
+- `ci`
+- `docs`
+- `feat`
+- `fix`
+- `perf`
+- `refactor`
+- `style`
+- `test`
+
+Rules:
+
+- `scope` is optional and should stay lowercase, for example `cli`, `docs`, or `docker/run-loop`
+- `subject` should be specific, stay under 73 characters, and not end with a period
+- vague summaries like `wip`, `update`, or `misc` are rejected
+- merge, revert, `fixup!`, and `squash!` commits are allowed as-is
+
+Examples:
+
+```text
+feat(cli): add commit hook installer
+docs: explain local hook setup
+fix(run-loop): handle empty status output
+```
+
+Invalid examples:
+
+```text
+update README
+feat(cli) add hook installer
+docs: update.
+```
+
+To enable validation in your local checkout, run:
+
+```bash
+./install.sh
+```
+
+To check a commit message file manually:
+
+```bash
+./scripts/validate-commit-message.sh .git/COMMIT_EDITMSG
+```
+
 ## Quickstart
 
 From the workspace root:
