@@ -1,0 +1,32 @@
+schedule:
+  cron: "0 */6 * * *"
+
+budget:
+  mode: daily
+  max_percent: 100
+  reserve_percent: 0
+  billing_mode: subscription
+  calibrate_enabled: true
+  snapshot_interval: 30m
+
+providers:
+  preference:
+    - codex
+  codex:
+    enabled: true
+    data_path: "~/.codex"
+    dangerously_bypass_approvals_and_sandbox: true
+
+tasks:
+  disabled:
+    - skill-groom
+
+projects:
+  - path: /workspace/codex_yolo
+  - path: /workspace/copilot_yolo
+  - path: /workspace/goal-portfolio-viewer
+  - path: /workspace/opencode_web_session
+  - path: /workspace/opencode_web_yolo
+  - path: /workspace/sg-cc-mile-subcaps-limits-viewer
+  - path: /workspace/stocks
+

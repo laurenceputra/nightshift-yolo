@@ -1,0 +1,14 @@
+schedule:
+  cron: "0 */6 * * *"
+
+budget:
+  mode: daily
+  max_percent: 100
+  reserve_percent: 0
+  billing_mode: subscription
+  calibrate_enabled: true
+  snapshot_interval: 30m
+
+tasks:
+  disabled:
+    - skill-groom

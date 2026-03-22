@@ -1,0 +1,441 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+resolve_source() {
+  local src="$1"
+  while [[ -L "${src}" ]]; do
+    local dir
+    dir="$(cd "$(dirname "${src}")" && pwd)"
+    src="$(readlink "${src}")"
+    [[ "${src}" != /* ]] && src="${dir}/${src}"
+  done
+  printf '%s\n' "${src}"
+}
+
+SELF_PATH="$(resolve_source "${BASH_SOURCE[0]}")"
+BIN_DIR="$(cd "$(dirname "${SELF_PATH}")" && pwd)"
+REPO_DIR="$(cd "${BIN_DIR}/.." && pwd)"
+VERSION_FILE="${REPO_DIR}/VERSION"
+GENERATOR="${REPO_DIR}/scripts/generate-config.sh"
+DOCKERFILE="${REPO_DIR}/Dockerfile"
+
+IMAGE="${NIGHTSHIFT_YOLO_IMAGE:-nightshift-yolo:local}"
+DAYS="${NIGHTSHIFT_YOLO_DAYS:-45}"
+INTERVAL_SECONDS="${NIGHTSHIFT_YOLO_INTERVAL_SECONDS:-21600}"
+MAX_TASKS="${NIGHTSHIFT_YOLO_MAX_TASKS:-1}"
+MAX_PROJECTS="${NIGHTSHIFT_YOLO_MAX_PROJECTS:-0}"
+WORKSPACE="$(pwd)"
+REBUILD=0
+DRY_RUN=0
+FOREGROUND=0
+RUN_ONCE=0
+PROVIDER_FLAGS_SET=0
+ENABLE_CODEX=0
+ENABLE_COPILOT=0
+
+usage() {
+  cat <<'EOF'
+Usage:
+  nightshift-yolo start [--workspace PATH] [--days N] [--interval SECONDS] [--max-tasks N] [--max-projects N] [--codex] [--copilot] [--rebuild] [--foreground] [--once] [--dry-run]
+  nightshift-yolo stop [--workspace PATH]
+  nightshift-yolo status [--workspace PATH]
+  nightshift-yolo logs [--workspace PATH] [docker logs args...]
+  nightshift-yolo config [--workspace PATH] [--days N] [--codex] [--copilot]
+  nightshift-yolo version
+EOF
+}
+
+version() {
+  if [[ -f "${VERSION_FILE}" ]]; then
+    tr -d '\n' < "${VERSION_FILE}"
+  else
+    printf 'unknown'
+  fi
+  printf '\n'
+}
+
+sha256_short() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | awk '{print substr($1,1,12)}'
+  else
+    printf '%s' "$1" | shasum -a 256 | awk '{print substr($1,1,12)}'
+  fi
+}
+
+workspace_state_dir() {
+  local ws="$1"
+  local state_parent
+  if [[ -n "${XDG_STATE_HOME:-}" ]]; then
+    state_parent="${XDG_STATE_HOME}"
+  elif mkdir -p "${HOME}/.local/state" >/dev/null 2>&1; then
+    state_parent="${HOME}/.local/state"
+  else
+    state_parent="${ws}/.nightshift-yolo-state"
+  fi
+  local state_root="${state_parent}/nightshift-yolo"
+  local hash
+  hash="$(sha256_short "${ws}")"
+  printf '%s/%s\n' "${state_root}" "${hash}"
+}
+
+container_name() {
+  local ws="$1"
+  local base hash
+  base="$(basename "${ws}")"
+  hash="$(sha256_short "${ws}")"
+  printf 'nightshift-yolo-%s-%s\n' "${base}" "${hash}"
+}
+
+ensure_docker() {
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    return
+  fi
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "Docker is required." >&2
+    exit 127
+  fi
+  if ! docker info >/dev/null 2>&1; then
+    echo "Docker daemon is not running." >&2
+    exit 1
+  fi
+}
+
+parse_common_args() {
+  while [[ "${#}" -gt 0 ]]; do
+    case "${1}" in
+      --workspace)
+        WORKSPACE="${2}"
+        shift 2
+        ;;
+      --days)
+        DAYS="${2}"
+        shift 2
+        ;;
+      --interval)
+        INTERVAL_SECONDS="${2}"
+        shift 2
+        ;;
+      --max-tasks)
+        MAX_TASKS="${2}"
+        shift 2
+        ;;
+      --max-projects)
+        MAX_PROJECTS="${2}"
+        shift 2
+        ;;
+      --codex)
+        PROVIDER_FLAGS_SET=1
+        ENABLE_CODEX=1
+        shift
+        ;;
+      --copilot)
+        PROVIDER_FLAGS_SET=1
+        ENABLE_COPILOT=1
+        shift
+        ;;
+      --rebuild)
+        REBUILD=1
+        shift
+        ;;
+      --foreground)
+        FOREGROUND=1
+        shift
+        ;;
+      --once)
+        RUN_ONCE=1
+        shift
+        ;;
+      --dry-run)
+        DRY_RUN=1
+        shift
+        ;;
+      --help|-h)
+        usage
+        exit 0
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  printf '%s\n' "$@"
+}
+
+build_image() {
+  local build_cmd=(docker build -t "${IMAGE}" -f "${DOCKERFILE}" "${REPO_DIR}")
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    printf 'DRY RUN: '
+    printf '%q ' "${build_cmd[@]}"
+    printf '\n'
+    return
+  fi
+  "${build_cmd[@]}"
+}
+
+generate_config() {
+  local ws="$1"
+  local state_dir runtime_home config_dir config_file projects_file
+  local generator_args
+  state_dir="$(workspace_state_dir "${ws}")"
+  runtime_home="${state_dir}/home"
+  config_dir="${runtime_home}/.config/nightshift"
+  config_file="${config_dir}/config.yaml"
+  projects_file="${state_dir}/active-projects.tsv"
+
+  mkdir -p "${config_dir}"
+
+  generator_args=(
+    --workspace "${ws}"
+    --days "${DAYS}"
+    --output "${config_file}"
+    --projects-output "${projects_file}"
+  )
+
+  if [[ "${PROVIDER_FLAGS_SET}" == "1" ]]; then
+    if [[ "${ENABLE_CODEX}" == "1" ]]; then
+      generator_args+=(--codex)
+    fi
+    if [[ "${ENABLE_COPILOT}" == "1" ]]; then
+      generator_args+=(--copilot)
+    fi
+  fi
+
+  "${GENERATOR}" \
+    "${generator_args[@]}"
+
+  printf '%s\n' "${config_file}"
+}
+
+count_projects() {
+  local projects_file="$1"
+  if [[ ! -f "${projects_file}" ]]; then
+    printf '0\n'
+    return
+  fi
+  wc -l < "${projects_file}" | tr -d ' '
+}
+
+print_config_summary() {
+  local ws="$1"
+  local state_dir projects_file count
+  state_dir="$(workspace_state_dir "${ws}")"
+  projects_file="${state_dir}/active-projects.tsv"
+  count="$(count_projects "${projects_file}")"
+
+  printf 'Workspace: %s\n' "${ws}"
+  printf 'Active projects window: last %s days\n' "${DAYS}"
+  if [[ "${PROVIDER_FLAGS_SET}" == "1" ]]; then
+    printf 'Providers:'
+    [[ "${ENABLE_CODEX}" == "1" ]] && printf ' codex'
+    [[ "${ENABLE_COPILOT}" == "1" ]] && printf ' copilot'
+    printf '\n'
+  else
+    printf 'Providers: codex copilot\n'
+  fi
+  printf 'Active projects: %s\n' "${count}"
+  if [[ -f "${projects_file}" ]]; then
+    cat "${projects_file}"
+  fi
+}
+
+start_cmd() {
+  local ws="$1"
+  local ws_name state_dir runtime_home container ssh_sock config_file projects_file project_count
+  ws="$(cd "${ws}" && pwd)"
+  state_dir="$(workspace_state_dir "${ws}")"
+  runtime_home="${state_dir}/home"
+  container="$(container_name "${ws}")"
+  config_file="$(generate_config "${ws}")"
+  projects_file="${state_dir}/active-projects.tsv"
+  project_count="$(count_projects "${projects_file}")"
+
+  if [[ "${project_count}" == "0" ]]; then
+    echo "No active git repos found under ${ws} in the last ${DAYS} days." >&2
+    exit 1
+  fi
+
+  if [[ "${MAX_PROJECTS}" == "0" ]]; then
+    MAX_PROJECTS="${project_count}"
+  fi
+
+  ensure_docker
+
+  if [[ "${REBUILD}" == "1" || "${DRY_RUN}" == "1" ]]; then
+    build_image
+  elif [[ "${DRY_RUN}" != "1" ]] && ! docker image inspect "${IMAGE}" >/dev/null 2>&1; then
+    build_image
+  fi
+
+  mkdir -p "${runtime_home}"
+
+  local docker_args=(docker run --rm --name "${container}")
+  if [[ "${FOREGROUND}" == "0" ]]; then
+    docker_args+=(-d)
+  fi
+
+  docker_args+=(
+    -e "HOST_UID=$(id -u)"
+    -e "HOST_GID=$(id -g)"
+    -e "HOST_USER=$(id -un)"
+    -e "HOST_GROUP=$(id -gn)"
+    -e "HOME=/home/nightshift"
+    -e "NIGHTSHIFT_YOLO_INTERVAL_SECONDS=${INTERVAL_SECONDS}"
+    -e "NIGHTSHIFT_YOLO_MAX_TASKS=${MAX_TASKS}"
+    -e "NIGHTSHIFT_YOLO_MAX_PROJECTS=${MAX_PROJECTS}"
+    -e "NIGHTSHIFT_YOLO_RUN_ONCE=${RUN_ONCE}"
+    -v "${ws}:/workspace"
+    -v "${runtime_home}:/home/nightshift"
+  )
+
+  if [[ -f "${HOME}/.gitconfig" ]]; then
+    docker_args+=(-v "${HOME}/.gitconfig:/home/nightshift/.gitconfig:ro")
+  fi
+
+  if [[ -d "${HOME}/.codex" ]]; then
+    docker_args+=(-v "${HOME}/.codex:/home/nightshift/.codex")
+  fi
+
+  if [[ -d "${HOME}/.copilot" ]]; then
+    docker_args+=(-v "${HOME}/.copilot:/home/nightshift/.copilot")
+  fi
+
+  if [[ -d "${HOME}/.config/gh" ]]; then
+    docker_args+=(-v "${HOME}/.config/gh:/home/nightshift/.config/gh")
+  fi
+
+  if [[ -n "${GH_TOKEN:-}" ]]; then
+    docker_args+=(-e GH_TOKEN)
+  fi
+
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    docker_args+=(-e GITHUB_TOKEN)
+  fi
+
+  if [[ -n "${OPENAI_API_KEY:-}" ]]; then
+    docker_args+=(-e OPENAI_API_KEY)
+  fi
+
+  if [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}" ]]; then
+    ssh_sock="/ssh-agent"
+    docker_args+=(-e "SSH_AUTH_SOCK=${ssh_sock}" -v "${SSH_AUTH_SOCK}:${ssh_sock}")
+  fi
+
+  if [[ -f "${HOME}/.ssh/known_hosts" || -f "${HOME}/.ssh/config" ]]; then
+    mkdir -p "${runtime_home}/.ssh"
+    if [[ -f "${HOME}/.ssh/known_hosts" ]]; then
+      cp "${HOME}/.ssh/known_hosts" "${runtime_home}/.ssh/known_hosts"
+    fi
+    if [[ -f "${HOME}/.ssh/config" ]]; then
+      cp "${HOME}/.ssh/config" "${runtime_home}/.ssh/config"
+    fi
+    docker_args+=(-v "${runtime_home}/.ssh:/home/nightshift/.ssh")
+  fi
+
+  docker_args+=("${IMAGE}" "nightshift-yolo-loop")
+
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    printf 'Generated config: %s\n' "${config_file}"
+    print_config_summary "${ws}"
+    printf 'DRY RUN: '
+    printf '%q ' "${docker_args[@]}"
+    printf '\n'
+    return
+  fi
+
+  if docker container inspect "${container}" >/dev/null 2>&1; then
+    docker rm -f "${container}" >/dev/null
+  fi
+
+  "${docker_args[@]}"
+
+  if [[ "${FOREGROUND}" == "0" ]]; then
+    printf 'Started %s\n' "${container}"
+  fi
+}
+
+stop_cmd() {
+  local ws="$1"
+  local container
+  ws="$(cd "${ws}" && pwd)"
+  container="$(container_name "${ws}")"
+  ensure_docker
+  if docker container inspect "${container}" >/dev/null 2>&1; then
+    docker rm -f "${container}" >/dev/null
+    printf 'Stopped %s\n' "${container}"
+  else
+    printf 'Container not found: %s\n' "${container}"
+  fi
+}
+
+status_cmd() {
+  local ws="$1"
+  local container
+  ws="$(cd "${ws}" && pwd)"
+  container="$(container_name "${ws}")"
+  ensure_docker
+  docker ps -a --filter "name=^${container}$"
+}
+
+logs_cmd() {
+  local ws="$1"
+  shift
+  local container
+  ws="$(cd "${ws}" && pwd)"
+  container="$(container_name "${ws}")"
+  ensure_docker
+  docker logs "$@" "${container}"
+}
+
+config_cmd() {
+  local ws="$1"
+  ws="$(cd "${ws}" && pwd)"
+  local config_file
+  config_file="$(generate_config "${ws}")"
+  printf '%s\n' "${config_file}"
+  print_config_summary "${ws}"
+}
+
+main() {
+  local cmd="${1:-}"
+  if [[ -z "${cmd}" ]]; then
+    usage >&2
+    exit 1
+  fi
+  shift || true
+
+  case "${cmd}" in
+    start)
+      parse_common_args "$@" >/dev/null
+      start_cmd "${WORKSPACE}"
+      ;;
+    stop)
+      parse_common_args "$@" >/dev/null
+      stop_cmd "${WORKSPACE}"
+      ;;
+    status)
+      parse_common_args "$@" >/dev/null
+      status_cmd "${WORKSPACE}"
+      ;;
+    logs)
+      parse_common_args "$@" >/dev/null
+      logs_cmd "${WORKSPACE}"
+      ;;
+    config)
+      parse_common_args "$@" >/dev/null
+      config_cmd "${WORKSPACE}"
+      ;;
+    version|--version)
+      version
+      ;;
+    help|--help|-h)
+      usage
+      ;;
+    *)
+      echo "Unknown command: ${cmd}" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
