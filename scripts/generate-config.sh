@@ -17,6 +17,9 @@ RESERVE_PERCENT=20
 BILLING_MODE="subscription"
 CALIBRATE_ENABLED="true"
 SNAPSHOT_INTERVAL="30m"
+WEEKLY_TOKENS=""
+COPILOT_MONTHLY_REQUESTS=""
+COPILOT_WEEKLY_BUDGET=""
 
 declare -a INCLUDE_PATHS=()
 declare -a EXCLUDE_PATHS=()
@@ -37,6 +40,8 @@ Options:
   --calibrate
   --no-calibrate
   --snapshot-interval DURATION
+  --weekly-tokens N
+  --copilot-monthly-requests N
   --include PATH
   --exclude PATH
   --projects-file PATH
@@ -76,6 +81,17 @@ workspace_relative() {
     printf '.'
   else
     printf '%s' "${path#"${WORKSPACE}/"}"
+  fi
+}
+
+container_project_path() {
+  local absolute_path="$1"
+  local relative_path
+  relative_path="$(workspace_relative "${absolute_path}")"
+  if [[ "${relative_path}" == "." ]]; then
+    printf '/workspace\n'
+  else
+    printf '/workspace/%s\n' "${relative_path}"
   fi
 }
 
@@ -178,6 +194,14 @@ while [[ "${#}" -gt 0 ]]; do
       SNAPSHOT_INTERVAL="${2}"
       shift 2
       ;;
+    --weekly-tokens)
+      WEEKLY_TOKENS="${2}"
+      shift 2
+      ;;
+    --copilot-monthly-requests)
+      COPILOT_MONTHLY_REQUESTS="${2}"
+      shift 2
+      ;;
     --include)
       INCLUDE_PATHS+=("${2}")
       shift 2
@@ -244,6 +268,21 @@ fi
 if ! validate_duration "${SNAPSHOT_INTERVAL}"; then
   echo "Invalid --snapshot-interval value: ${SNAPSHOT_INTERVAL}" >&2
   exit 1
+fi
+
+if [[ -n "${WEEKLY_TOKENS}" ]]; then
+  if ! is_integer "${WEEKLY_TOKENS}" || (( WEEKLY_TOKENS <= 0 )); then
+    echo "Invalid --weekly-tokens value: ${WEEKLY_TOKENS}" >&2
+    exit 1
+  fi
+fi
+
+if [[ -n "${COPILOT_MONTHLY_REQUESTS}" ]]; then
+  if ! is_integer "${COPILOT_MONTHLY_REQUESTS}" || (( COPILOT_MONTHLY_REQUESTS <= 0 )); then
+    echo "Invalid --copilot-monthly-requests value: ${COPILOT_MONTHLY_REQUESTS}" >&2
+    exit 1
+  fi
+  COPILOT_WEEKLY_BUDGET=$(( (COPILOT_MONTHLY_REQUESTS + 3) / 4 ))
 fi
 
 if [[ "${PROVIDER_FILTER}" == "0" ]]; then
@@ -389,6 +428,20 @@ budget:
   billing_mode: ${BILLING_MODE}
   calibrate_enabled: ${CALIBRATE_ENABLED}
   snapshot_interval: ${SNAPSHOT_INTERVAL}
+EOF
+
+if [[ -n "${WEEKLY_TOKENS}" ]]; then
+  printf '  weekly_tokens: %s\n' "${WEEKLY_TOKENS}" >> "${OUTPUT}"
+fi
+
+if [[ -n "${COPILOT_WEEKLY_BUDGET}" ]]; then
+  cat >> "${OUTPUT}" <<EOF
+  per_provider:
+    copilot: ${COPILOT_WEEKLY_BUDGET}
+EOF
+fi
+
+cat >> "${OUTPUT}" <<'EOF'
 
 tasks:
   disabled:
@@ -405,12 +458,22 @@ if [[ "${REQUESTED_COPILOT}" == "1" ]]; then
   printf '    - copilot\n' >> "${OUTPUT}"
 fi
 
+cat >> "${OUTPUT}" <<'EOF'
+  claude:
+    enabled: false
+EOF
+
 if [[ "${REQUESTED_CODEX}" == "1" ]]; then
   cat >> "${OUTPUT}" <<'EOF'
   codex:
     enabled: true
     data_path: "~/.codex"
     dangerously_bypass_approvals_and_sandbox: true
+EOF
+else
+  cat >> "${OUTPUT}" <<'EOF'
+  codex:
+    enabled: false
 EOF
 fi
 
@@ -421,12 +484,17 @@ if [[ "${REQUESTED_COPILOT}" == "1" ]]; then
     data_path: "~/.copilot"
     dangerously_skip_permissions: true
 EOF
+else
+  cat >> "${OUTPUT}" <<'EOF'
+  copilot:
+    enabled: false
+EOF
 fi
 
 if [[ -s "${tmp_projects}" ]]; then
   printf '\nprojects:\n' >> "${OUTPUT}"
   while IFS= read -r project_path; do
-    printf '  - path: %s\n' "$(yaml_quote "${project_path}")" >> "${OUTPUT}"
+    printf '  - path: %s\n' "$(yaml_quote "$(container_project_path "${project_path}")")" >> "${OUTPUT}"
   done < "${tmp_projects}"
 else
   printf '\nprojects: []\n' >> "${OUTPUT}"
@@ -449,6 +517,9 @@ if [[ -n "${SUMMARY_OUTPUT}" ]]; then
   printf 'budget_billing_mode=%s\n' "${BILLING_MODE}" >> "${SUMMARY_OUTPUT}"
   printf 'budget_calibrate_enabled=%s\n' "${CALIBRATE_ENABLED}" >> "${SUMMARY_OUTPUT}"
   printf 'budget_snapshot_interval=%s\n' "${SNAPSHOT_INTERVAL}" >> "${SUMMARY_OUTPUT}"
+  printf 'budget_weekly_tokens=%s\n' "${WEEKLY_TOKENS}" >> "${SUMMARY_OUTPUT}"
+  printf 'budget_copilot_monthly_requests=%s\n' "${COPILOT_MONTHLY_REQUESTS}" >> "${SUMMARY_OUTPUT}"
+  printf 'budget_copilot_weekly_budget=%s\n' "${COPILOT_WEEKLY_BUDGET}" >> "${SUMMARY_OUTPUT}"
   printf 'provider_preference=' >> "${SUMMARY_OUTPUT}"
   first=1
   if [[ "${REQUESTED_CODEX}" == "1" ]]; then

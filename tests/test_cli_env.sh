@@ -42,3 +42,11 @@ exclude_replace_output="$(
 
 assert_contains "${exclude_replace_output}" '  - active-a'
 assert_not_contains "${exclude_replace_output}" '  - active-b'
+
+copilot_budget_output="$(
+  NIGHTSHIFT_YOLO_COPILOT_MONTHLY_REQUESTS=1200 \
+  "${ROOT}/bin/nightshift-yolo" config --workspace "${WORKDIR}" --copilot
+)"
+
+assert_contains "${copilot_budget_output}" 'per_provider:'
+assert_contains "${copilot_budget_output}" 'copilot: 300'

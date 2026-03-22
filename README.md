@@ -20,7 +20,14 @@ Run from this repo:
 ./install.sh
 ```
 
-If `~/.local/bin` is on your `PATH`, this installs `nightshift-yolo`.
+This installs a runtime copy into `~/.nightshift-yolo` and links `nightshift-yolo`
+from `~/.local/bin` by default. Override paths with:
+
+- `NIGHTSHIFT_YOLO_INSTALL_DIR`
+- `NIGHTSHIFT_YOLO_BIN_DIR`
+
+Install copies only runtime files (`bin/`, `scripts/`, `docker/`, `Dockerfile`,
+`VERSION`) plus `nightshift-yolo.yaml.sample` into the install directory.
 
 ## Quickstart
 
@@ -49,10 +56,31 @@ Set an explicit 80% cap and keep 20% in reserve:
 nightshift-yolo start --max-percent 80 --reserve-percent 20
 ```
 
-Use API billing with calibration disabled:
+Preview Copilot request budgeting (example: 1200 premium requests/month):
+
+```bash
+nightshift-yolo config --copilot --copilot-monthly-requests 1200
+```
+
+To actually run with those settings, pass the same flags to `start` (or set env/YAML defaults):
+
+```bash
+nightshift-yolo start --copilot --copilot-monthly-requests 1200
+```
+
+This maps to `budget.per_provider.copilot` in the rendered Nightshift config using
+`ceil(monthly_requests / 4)` so Nightshift's Copilot budget math tracks request quotas better.
+
+Preview API billing with calibration disabled:
 
 ```bash
 nightshift-yolo config --billing-mode api --no-calibrate
+```
+
+To run with those settings, pass the same flags to `start`:
+
+```bash
+nightshift-yolo start --billing-mode api --no-calibrate
 ```
 
 Render a dry run without writing the generated config or starting Docker:
@@ -109,10 +137,68 @@ Render the effective config and summary without persisting the generated config:
 nightshift-yolo config --copilot
 ```
 
+`config` is read-only and side-effect free. It does not save flags for later `start` runs.
+If you want the same settings when starting, pass the same flags to `start` (or set
+them via environment variables / YAML defaults).
+
+Run with budget checks bypassed inside Nightshift (`nightshift run --ignore-budget`):
+
+```bash
+nightshift-yolo start --ignore-budget
+```
+
+`--ignore-budget` is only applied when Copilot is the sole enabled provider. If Codex is enabled, launcher keeps budget checks on.
+
 Run detached with provider and budget overrides:
 
 ```bash
 nightshift-yolo start --copilot --max-percent 70 --reserve-percent 20
+```
+
+## YAML defaults
+
+`nightshift-yolo` can read a launcher defaults YAML file. By default it looks for:
+
+- `nightshift-yolo.yaml` in the install/repo directory
+- `.nightshift-yolo.yaml` in the install/repo directory
+
+You can also point to a file explicitly:
+
+```bash
+nightshift-yolo start --config-file ~/my-nightshift-yolo.yaml
+```
+
+After install, a starter file is available at:
+
+- `~/.nightshift-yolo/nightshift-yolo.yaml.sample`
+
+Copy it to `~/.nightshift-yolo/nightshift-yolo.yaml` and edit as needed.
+
+Precedence is: CLI flags > environment variables > YAML defaults > built-in defaults.
+
+Example YAML:
+
+```yaml
+providers:
+  codex: false
+  copilot: true
+
+budget:
+  max_percent: 80
+  reserve_percent: 20
+  billing_mode: subscription
+  calibrate_enabled: true
+  snapshot_interval: 30m
+  copilot_monthly_requests: 1200
+
+projects:
+  include:
+    - repo-a
+  exclude:
+    - repo-b
+
+run:
+  ignore_budget: true
 ```
 
 Debug in the foreground:
@@ -130,6 +216,10 @@ All config-affecting flags available to `start`, `start --dry-run`, `config`, an
 - `NIGHTSHIFT_YOLO_BILLING_MODE`
 - `NIGHTSHIFT_YOLO_CALIBRATE_ENABLED`
 - `NIGHTSHIFT_YOLO_SNAPSHOT_INTERVAL`
+- `NIGHTSHIFT_YOLO_WEEKLY_TOKENS`
+- `NIGHTSHIFT_YOLO_COPILOT_MONTHLY_REQUESTS`
+- `NIGHTSHIFT_YOLO_IGNORE_BUDGET`
+- `NIGHTSHIFT_YOLO_CONFIG_FILE`
 - `NIGHTSHIFT_YOLO_INCLUDE`
 - `NIGHTSHIFT_YOLO_EXCLUDE`
 - `NIGHTSHIFT_YOLO_PROJECTS_FILE`
@@ -157,7 +247,7 @@ It checks:
 - `nightshift doctor` and `nightshift run --dry-run --yes` inside the Docker image against the rendered temporary config
 - Codex auth when Codex is enabled
 - Copilot auth and GitHub CLI auth when Copilot is enabled
-- SSH agent availability when any resolved repo uses SSH remotes
+- SSH auth availability when any resolved repo uses SSH remotes (`~/.ssh` key material mounted into the container)
 
 Warnings do not block `start`, but hard failures do.
 
@@ -175,7 +265,7 @@ Host requirements:
 - A valid Codex login in `~/.codex` for Codex runs
 - Copilot auth material in `~/.copilot` for Copilot runs
 - GitHub CLI auth for Copilot-enabled runs and future PR-capable workflows
-- SSH agent access when any resolved repo uses SSH remotes
+- SSH key material in `~/.ssh` for SSH remotes (mounted into the container)
 
 Container image version behavior:
 

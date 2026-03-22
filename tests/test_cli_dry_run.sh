@@ -27,3 +27,7 @@ assert_contains "${output}" 'Planned Docker command: docker run'
 assert_contains "${output}" '/.copilot:/home/nightshift/.copilot'
 assert_contains "${output}" '/.config/gh:/home/nightshift/.config/gh'
 assert_contains "${output}" '/home/nightshift/.ssh'
+
+ignore_output="$(${ROOT}/bin/nightshift-yolo start --workspace "${WORKDIR}" --copilot --dry-run --ignore-budget)"
+assert_contains "${ignore_output}" 'NIGHTSHIFT_YOLO_IGNORE_BUDGET=true'
+assert_contains "${ignore_output}" 'NIGHTSHIFT_YOLO_ENABLED_PROVIDERS=copilot'

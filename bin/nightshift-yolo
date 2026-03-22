@@ -52,12 +52,24 @@ MAX_PERCENT="${NIGHTSHIFT_YOLO_MAX_PERCENT:-80}"
 RESERVE_PERCENT="${NIGHTSHIFT_YOLO_RESERVE_PERCENT:-20}"
 BILLING_MODE="${NIGHTSHIFT_YOLO_BILLING_MODE:-subscription}"
 SNAPSHOT_INTERVAL="${NIGHTSHIFT_YOLO_SNAPSHOT_INTERVAL:-30m}"
+WEEKLY_TOKENS="${NIGHTSHIFT_YOLO_WEEKLY_TOKENS:-}"
+COPILOT_MONTHLY_REQUESTS="${NIGHTSHIFT_YOLO_COPILOT_MONTHLY_REQUESTS:-}"
 PROJECTS_FILE="${NIGHTSHIFT_YOLO_PROJECTS_FILE:-}"
+CONFIG_FILE="${NIGHTSHIFT_YOLO_CONFIG_FILE:-}"
+IGNORE_BUDGET='false'
+CONFIG_DEFAULTS_APPLIED=0
 
 CALIBRATE_ENABLED='true'
 if [[ -v NIGHTSHIFT_YOLO_CALIBRATE_ENABLED ]]; then
   if ! CALIBRATE_ENABLED="$(normalize_boolean "${NIGHTSHIFT_YOLO_CALIBRATE_ENABLED}")"; then
     printf 'Invalid NIGHTSHIFT_YOLO_CALIBRATE_ENABLED value: %s\n' "${NIGHTSHIFT_YOLO_CALIBRATE_ENABLED}" >&2
+    exit 1
+  fi
+fi
+
+if [[ -v NIGHTSHIFT_YOLO_IGNORE_BUDGET ]]; then
+  if ! IGNORE_BUDGET="$(normalize_boolean "${NIGHTSHIFT_YOLO_IGNORE_BUDGET}")"; then
+    printf 'Invalid NIGHTSHIFT_YOLO_IGNORE_BUDGET value: %s\n' "${NIGHTSHIFT_YOLO_IGNORE_BUDGET}" >&2
     exit 1
   fi
 fi
@@ -130,8 +142,13 @@ Common config flags:
   --max-percent N             Budget cap percent (default: 80)
   --reserve-percent N         Budget reserve percent (default: 20)
   --billing-mode MODE         subscription or api (default: subscription)
+  --weekly-tokens N           Nightshift fallback weekly budget override
+  --copilot-monthly-requests N
+                              Copilot monthly request cap (mapped to per_provider.copilot)
   --calibrate | --no-calibrate
   --snapshot-interval DUR     Go-style duration such as 30m, 1h, 90s (default: 30m)
+  --ignore-budget             Pass --ignore-budget only when copilot is the sole enabled provider
+  --config-file PATH          YAML defaults file (default: nightshift-yolo.yaml in install directory)
   --include PATH              Repeatable repo include override
   --exclude PATH              Repeatable repo exclude override
   --projects-file PATH        Explicit workspace-relative project manifest
@@ -183,6 +200,350 @@ file_sha256() {
 
 realpath_existing() {
   node -e 'const fs=require("fs"); process.stdout.write(fs.realpathSync.native(process.argv[1]));' "$1"
+}
+
+trim_whitespace() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "${value}"
+}
+
+yaml_unquote() {
+  local value
+  value="$(trim_whitespace "$1")"
+  if [[ "${value}" =~ ^\"(.*)\"$ ]]; then
+    value="${BASH_REMATCH[1]}"
+    value="${value//\\\"/\"}"
+  elif [[ "${value}" =~ ^\'(.*)\'$ ]]; then
+    value="${BASH_REMATCH[1]}"
+    value="${value//\'\'/\'}"
+  fi
+  printf '%s' "${value}"
+}
+
+parse_yaml_inline_list() {
+  local raw_value="$1"
+  local location="$2"
+  local input body
+  input="$(trim_whitespace "${raw_value}")"
+  if [[ "${input}" != \[*\] ]]; then
+    return 1
+  fi
+
+  body="${input:1:${#input}-2}"
+  body="$(trim_whitespace "${body}")"
+  if [[ -z "${body}" ]]; then
+    return 0
+  fi
+
+  local token=""
+  local quote=""
+  local ch
+  local next
+  local i
+  local length=${#body}
+  local -a values=()
+
+  for (( i = 0; i < length; i++ )); do
+    ch="${body:i:1}"
+    if [[ -n "${quote}" ]]; then
+      if [[ "${quote}" == '"' && "${ch}" == '\\' && $((i + 1)) -lt ${length} ]]; then
+        next="${body:i+1:1}"
+        token+="${ch}${next}"
+        i=$((i + 1))
+        continue
+      fi
+      token+="${ch}"
+      if [[ "${ch}" == "${quote}" ]]; then
+        quote=""
+      fi
+      continue
+    fi
+
+    case "${ch}" in
+      "'"|'"')
+        quote="${ch}"
+        token+="${ch}"
+        ;;
+      ',')
+        values+=("$(yaml_unquote "${token}")")
+        token=""
+        ;;
+      *)
+        token+="${ch}"
+        ;;
+    esac
+  done
+
+  if [[ -n "${quote}" ]]; then
+    fatal "Unterminated string in inline list at ${location}"
+  fi
+
+  values+=("$(yaml_unquote "${token}")")
+
+  local value
+  for value in "${values[@]}"; do
+    value="$(trim_whitespace "${value}")"
+    if [[ -n "${value}" ]]; then
+      printf '%s\n' "${value}"
+    fi
+  done
+}
+
+resolve_config_file_path() {
+  local candidate="$1"
+  if [[ -z "${candidate}" ]]; then
+    return 1
+  fi
+
+  if [[ "${candidate}" != /* ]]; then
+    candidate="$(pwd)/${candidate}"
+  fi
+
+  if [[ ! -f "${candidate}" ]]; then
+    fatal "Config file not found: ${candidate}"
+  fi
+
+  realpath_existing "${candidate}"
+}
+
+discover_config_file() {
+  local candidate
+  if [[ -n "${CONFIG_FILE}" ]]; then
+    resolve_config_file_path "${CONFIG_FILE}"
+    return 0
+  fi
+
+  candidate="${REPO_DIR}/nightshift-yolo.yaml"
+  if [[ -f "${candidate}" ]]; then
+    realpath_existing "${candidate}"
+    return 0
+  fi
+
+  candidate="${REPO_DIR}/.nightshift-yolo.yaml"
+  if [[ -f "${candidate}" ]]; then
+    realpath_existing "${candidate}"
+    return 0
+  fi
+
+  return 1
+}
+
+inspect_config_file_arg() {
+  local -a args=("$@")
+  while [[ "${#args[@]}" -gt 0 ]]; do
+    case "${args[0]}" in
+      --config-file)
+        if [[ "${#args[@]}" -lt 2 ]]; then
+          fatal 'Missing value for --config-file'
+        fi
+        CONFIG_FILE="${args[1]}"
+        args=("${args[@]:2}")
+        ;;
+      *)
+        args=("${args[@]:1}")
+        ;;
+    esac
+  done
+}
+
+apply_launcher_yaml_defaults() {
+  local config_path="$1"
+  local line line_number=0
+  local section=""
+  local list_context=""
+  local include_initialized=0
+  local exclude_initialized=0
+  local provider_config_seen=0
+
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line_number=$((line_number + 1))
+    line="${line%$'\r'}"
+
+    if [[ "${line}" =~ ^[[:space:]]*$ ]]; then
+      continue
+    fi
+    if [[ "${line}" =~ ^[[:space:]]*# ]]; then
+      continue
+    fi
+
+    local indent_text content indent
+    if [[ ! "${line}" =~ ^([[:space:]]*)(.*)$ ]]; then
+      continue
+    fi
+    indent_text="${BASH_REMATCH[1]}"
+    content="${BASH_REMATCH[2]}"
+    indent=${#indent_text}
+    content="$(trim_whitespace "${content}")"
+
+    if (( indent % 2 != 0 )); then
+      fatal "Invalid YAML indentation in ${config_path}:${line_number}"
+    fi
+
+    if (( indent == 4 )); then
+      if [[ "${list_context}" == 'include' && "${content}" == '- '* ]]; then
+        if [[ ! -v NIGHTSHIFT_YOLO_INCLUDE ]]; then
+          if [[ "${include_initialized}" == '0' ]]; then
+            INCLUDE_PATHS=()
+            include_initialized=1
+          fi
+          INCLUDE_PATHS+=("$(yaml_unquote "${content#- }")")
+        fi
+        continue
+      fi
+      if [[ "${list_context}" == 'exclude' && "${content}" == '- '* ]]; then
+        if [[ ! -v NIGHTSHIFT_YOLO_EXCLUDE ]]; then
+          if [[ "${exclude_initialized}" == '0' ]]; then
+            EXCLUDE_PATHS=()
+            exclude_initialized=1
+          fi
+          EXCLUDE_PATHS+=("$(yaml_unquote "${content#- }")")
+        fi
+        continue
+      fi
+    fi
+
+    local key raw_value value
+    if [[ ! "${content}" =~ ^([A-Za-z0-9_-]+):[[:space:]]*(.*)$ ]]; then
+      continue
+    fi
+    key="${BASH_REMATCH[1]}"
+    raw_value="${BASH_REMATCH[2]}"
+    value="$(yaml_unquote "${raw_value}")"
+
+    if (( indent == 0 )); then
+      section="${key}"
+      list_context=""
+      continue
+    fi
+
+    if (( indent == 2 )); then
+      list_context=""
+      case "${section}:${key}" in
+        providers:codex)
+          if ! value="$(normalize_boolean "${value}")"; then
+            fatal "Invalid providers.codex value in ${config_path}:${line_number}"
+          fi
+          provider_config_seen=1
+          PROVIDER_FLAGS_SET=1
+          if [[ "${value}" == 'true' ]]; then
+            ENABLE_CODEX=1
+          else
+            ENABLE_CODEX=0
+          fi
+          ;;
+        providers:copilot)
+          if ! value="$(normalize_boolean "${value}")"; then
+            fatal "Invalid providers.copilot value in ${config_path}:${line_number}"
+          fi
+          provider_config_seen=1
+          PROVIDER_FLAGS_SET=1
+          if [[ "${value}" == 'true' ]]; then
+            ENABLE_COPILOT=1
+          else
+            ENABLE_COPILOT=0
+          fi
+          ;;
+        budget:max_percent)
+          if [[ ! -v NIGHTSHIFT_YOLO_MAX_PERCENT ]]; then
+            MAX_PERCENT="${value}"
+          fi
+          ;;
+        budget:reserve_percent)
+          if [[ ! -v NIGHTSHIFT_YOLO_RESERVE_PERCENT ]]; then
+            RESERVE_PERCENT="${value}"
+          fi
+          ;;
+        budget:billing_mode)
+          if [[ ! -v NIGHTSHIFT_YOLO_BILLING_MODE ]]; then
+            BILLING_MODE="${value}"
+          fi
+          ;;
+        budget:calibrate_enabled)
+          if [[ ! -v NIGHTSHIFT_YOLO_CALIBRATE_ENABLED ]]; then
+            if ! value="$(normalize_boolean "${value}")"; then
+              fatal "Invalid budget.calibrate_enabled value in ${config_path}:${line_number}"
+            fi
+            CALIBRATE_ENABLED="${value}"
+          fi
+          ;;
+        budget:snapshot_interval)
+          if [[ ! -v NIGHTSHIFT_YOLO_SNAPSHOT_INTERVAL ]]; then
+            SNAPSHOT_INTERVAL="${value}"
+          fi
+          ;;
+        budget:weekly_tokens)
+          if [[ ! -v NIGHTSHIFT_YOLO_WEEKLY_TOKENS ]]; then
+            WEEKLY_TOKENS="${value}"
+          fi
+          ;;
+        budget:copilot_monthly_requests)
+          if [[ ! -v NIGHTSHIFT_YOLO_COPILOT_MONTHLY_REQUESTS ]]; then
+            COPILOT_MONTHLY_REQUESTS="${value}"
+          fi
+          ;;
+        projects:file)
+          if [[ ! -v NIGHTSHIFT_YOLO_PROJECTS_FILE ]]; then
+            PROJECTS_FILE="${value}"
+          fi
+          ;;
+        projects:include)
+          if [[ ! -v NIGHTSHIFT_YOLO_INCLUDE && "$(trim_whitespace "${raw_value}")" == \[*\] ]]; then
+            if [[ "${include_initialized}" == '0' ]]; then
+              INCLUDE_PATHS=()
+              include_initialized=1
+            fi
+            while IFS= read -r item; do
+              INCLUDE_PATHS+=("${item}")
+            done < <(parse_yaml_inline_list "${raw_value}" "${config_path}:${line_number}")
+          elif [[ ! -v NIGHTSHIFT_YOLO_INCLUDE ]]; then
+            list_context='include'
+          fi
+          ;;
+        projects:exclude)
+          if [[ ! -v NIGHTSHIFT_YOLO_EXCLUDE && "$(trim_whitespace "${raw_value}")" == \[*\] ]]; then
+            if [[ "${exclude_initialized}" == '0' ]]; then
+              EXCLUDE_PATHS=()
+              exclude_initialized=1
+            fi
+            while IFS= read -r item; do
+              EXCLUDE_PATHS+=("${item}")
+            done < <(parse_yaml_inline_list "${raw_value}" "${config_path}:${line_number}")
+          elif [[ ! -v NIGHTSHIFT_YOLO_EXCLUDE ]]; then
+            list_context='exclude'
+          fi
+          ;;
+        run:ignore_budget)
+          if [[ ! -v NIGHTSHIFT_YOLO_IGNORE_BUDGET ]]; then
+            if ! value="$(normalize_boolean "${value}")"; then
+              fatal "Invalid run.ignore_budget value in ${config_path}:${line_number}"
+            fi
+            IGNORE_BUDGET="${value}"
+          fi
+          ;;
+      esac
+    fi
+  done < "${config_path}"
+
+  if [[ "${provider_config_seen}" == '1' && "${ENABLE_CODEX}" == '0' && "${ENABLE_COPILOT}" == '0' ]]; then
+    fatal "Config file enables no providers: ${config_path}"
+  fi
+}
+
+apply_config_defaults_once() {
+  if [[ "${CONFIG_DEFAULTS_APPLIED}" == '1' ]]; then
+    return
+  fi
+
+  inspect_config_file_arg "$@"
+
+  local config_path
+  if config_path="$(discover_config_file)"; then
+    apply_launcher_yaml_defaults "${config_path}"
+  fi
+
+  CONFIG_DEFAULTS_APPLIED=1
 }
 
 fetch_json_field() {
@@ -497,6 +858,14 @@ render_generator_args() {
     --snapshot-interval "${SNAPSHOT_INTERVAL}"
   )
 
+  if [[ -n "${WEEKLY_TOKENS}" ]]; then
+    args+=(--weekly-tokens "${WEEKLY_TOKENS}")
+  fi
+
+  if [[ -n "${COPILOT_MONTHLY_REQUESTS}" ]]; then
+    args+=(--copilot-monthly-requests "${COPILOT_MONTHLY_REQUESTS}")
+  fi
+
   if [[ "${CALIBRATE_ENABLED}" == "true" ]]; then
     args+=(--calibrate)
   else
@@ -615,6 +984,52 @@ project_uses_ssh_remote() {
       return 0
     fi
   done < <(git -C "${repo}" remote 2>/dev/null || true)
+  return 1
+}
+
+host_has_private_ssh_key() {
+  local ssh_dir="${HOME}/.ssh"
+  [[ -d "${ssh_dir}" ]] || return 1
+
+  local -a default_keys=(
+    "${ssh_dir}/id_ed25519"
+    "${ssh_dir}/id_ecdsa"
+    "${ssh_dir}/id_ecdsa_sk"
+    "${ssh_dir}/id_rsa"
+    "${ssh_dir}/id_dsa"
+    "${ssh_dir}/id_ed25519_sk"
+    "${ssh_dir}/id_xmss"
+  )
+
+  local key_path
+  for key_path in "${default_keys[@]}"; do
+    if [[ -f "${key_path}" ]]; then
+      return 0
+    fi
+  done
+
+  local candidate
+  local nullglob_was_set=0
+  if shopt -q nullglob; then
+    nullglob_was_set=1
+  fi
+  shopt -s nullglob
+  for candidate in "${ssh_dir}"/*; do
+    [[ -f "${candidate}" ]] || continue
+    case "$(basename "${candidate}")" in
+      *.pub|authorized_keys|known_hosts|known_hosts.old|config)
+        continue
+        ;;
+    esac
+    if [[ "${nullglob_was_set}" == "0" ]]; then
+      shopt -u nullglob
+    fi
+    return 0
+  done
+  if [[ "${nullglob_was_set}" == "0" ]]; then
+    shopt -u nullglob
+  fi
+
   return 1
 }
 
@@ -761,16 +1176,16 @@ run_preflight_checks() {
   done
 
   if [[ "${needs_ssh}" == "1" ]]; then
-    if [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}" ]]; then
-      record_preflight PASS 'SSH agent' 'SSH agent is available for SSH remotes' 'Start an ssh-agent and export SSH_AUTH_SOCK.'
+    if host_has_private_ssh_key; then
+      record_preflight PASS 'SSH auth' 'SSH remotes were detected and container SSH key material is available' 'No action needed.'
     else
-      record_preflight FAIL 'SSH agent' 'SSH remotes were detected but SSH_AUTH_SOCK is unavailable' 'Start an ssh-agent and export SSH_AUTH_SOCK.'
+      record_preflight FAIL 'SSH auth' 'SSH remotes were detected but container SSH key material is unavailable' 'Add a private key under ~/.ssh.'
     fi
   else
-    if [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}" ]]; then
-      record_preflight WARN 'SSH agent' 'SSH agent is available but not required for the current project set' 'No action needed.'
+    if host_has_private_ssh_key; then
+      record_preflight WARN 'SSH auth' 'Container SSH key material is available but not required for the current project set' 'No action needed.'
     else
-      record_preflight WARN 'SSH agent' 'No SSH remotes detected, so SSH agent access is optional' 'No action needed unless you switch to SSH remotes.'
+      record_preflight WARN 'SSH auth' 'No SSH remotes detected, so container SSH key material is optional' 'No action needed unless you switch to SSH remotes.'
     fi
   fi
 
@@ -803,7 +1218,7 @@ print_preflight_report() {
   for item in "${PREFLIGHT_RESULTS[@]}"; do
     IFS='|' read -r status name detail fix <<< "${item}"
     printf '%s %s: %s\n' "${status}" "${name}" "${detail}"
-    if [[ -n "${fix}" ]]; then
+    if [[ "${status}" != 'PASS' && -n "${fix}" ]]; then
       printf '  Fix: %s\n' "${fix}"
     fi
   done
@@ -896,7 +1311,8 @@ build_docker_args() {
   local runtime_home="$2"
   local container="$3"
   local project_count="$4"
-  local ssh_sock
+  local enabled_providers_csv
+  enabled_providers_csv="$(join_csv "${SUMMARY_ENABLED_PROVIDERS[@]}")"
   local max_projects_value="${MAX_PROJECTS}"
   if [[ "${max_projects_value}" == "0" ]]; then
     max_projects_value="${project_count}"
@@ -917,6 +1333,8 @@ build_docker_args() {
     -e "NIGHTSHIFT_YOLO_MAX_TASKS=${MAX_TASKS}"
     -e "NIGHTSHIFT_YOLO_MAX_PROJECTS=${max_projects_value}"
     -e "NIGHTSHIFT_YOLO_RUN_ONCE=${RUN_ONCE}"
+    -e "NIGHTSHIFT_YOLO_IGNORE_BUDGET=${IGNORE_BUDGET}"
+    -e "NIGHTSHIFT_YOLO_ENABLED_PROVIDERS=${enabled_providers_csv}"
     -v "${ws}:/workspace"
     -v "${runtime_home}:/home/nightshift"
   )
@@ -942,20 +1360,8 @@ build_docker_args() {
   if [[ -n "${OPENAI_API_KEY:-}" ]]; then
     docker_args+=(-e OPENAI_API_KEY)
   fi
-  if [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}" ]]; then
-    ssh_sock='/ssh-agent'
-    docker_args+=(-e "SSH_AUTH_SOCK=${ssh_sock}" -v "${SSH_AUTH_SOCK}:${ssh_sock}")
-  fi
-
-  if [[ -f "${HOME}/.ssh/known_hosts" || -f "${HOME}/.ssh/config" ]]; then
-    mkdir -p "${runtime_home}/.ssh"
-    if [[ -f "${HOME}/.ssh/known_hosts" ]]; then
-      cp "${HOME}/.ssh/known_hosts" "${runtime_home}/.ssh/known_hosts"
-    fi
-    if [[ -f "${HOME}/.ssh/config" ]]; then
-      cp "${HOME}/.ssh/config" "${runtime_home}/.ssh/config"
-    fi
-    docker_args+=(-v "${runtime_home}/.ssh:/home/nightshift/.ssh")
+  if [[ -d "${HOME}/.ssh" ]]; then
+    docker_args+=(-v "${HOME}/.ssh:/home/nightshift/.ssh:ro")
   fi
 
   docker_args+=("${IMAGE}" 'nightshift-yolo-loop')
@@ -965,10 +1371,13 @@ build_docker_args() {
 build_validation_docker_args() {
   local ws="$1"
   local runtime_home="$2"
-  local ssh_sock
 
   local -a docker_args=(
-    docker run --rm --entrypoint bash
+    docker run --rm
+    -e "HOST_UID=$(id -u)"
+    -e "HOST_GID=$(id -g)"
+    -e "HOST_USER=$(id -un)"
+    -e "HOST_GROUP=$(id -gn)"
     -e 'HOME=/home/nightshift'
     -v "${ws}:/workspace"
     -v "${runtime_home}:/home/nightshift"
@@ -992,24 +1401,13 @@ build_validation_docker_args() {
   if [[ -n "${OPENAI_API_KEY:-}" ]]; then
     docker_args+=(-e OPENAI_API_KEY)
   fi
-  if [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}" ]]; then
-    ssh_sock='/ssh-agent'
-    docker_args+=(-e "SSH_AUTH_SOCK=${ssh_sock}" -v "${SSH_AUTH_SOCK}:${ssh_sock}")
-  fi
-
-  if [[ -f "${HOME}/.ssh/known_hosts" || -f "${HOME}/.ssh/config" ]]; then
-    mkdir -p "${runtime_home}/.ssh"
-    if [[ -f "${HOME}/.ssh/known_hosts" ]]; then
-      cp "${HOME}/.ssh/known_hosts" "${runtime_home}/.ssh/known_hosts"
-    fi
-    if [[ -f "${HOME}/.ssh/config" ]]; then
-      cp "${HOME}/.ssh/config" "${runtime_home}/.ssh/config"
-    fi
-    docker_args+=(-v "${runtime_home}/.ssh:/home/nightshift/.ssh")
+  if [[ -d "${HOME}/.ssh" ]]; then
+    docker_args+=(-v "${HOME}/.ssh:/home/nightshift/.ssh:ro")
   fi
 
   docker_args+=(
     "${IMAGE}"
+    bash
     -lc
     'nightshift doctor && nightshift run --dry-run --yes --max-projects 1 --max-tasks 1'
   )
@@ -1035,6 +1433,9 @@ run_nightshift_native_validation() {
 }
 
 parse_start_like_args() {
+  apply_config_defaults_once "$@"
+
+  local cli_provider_flags=0
   while [[ "${#}" -gt 0 ]]; do
     case "${1}" in
       --workspace)
@@ -1077,6 +1478,16 @@ parse_start_like_args() {
         BILLING_MODE="${2}"
         shift 2
         ;;
+      --weekly-tokens)
+        require_arg '--weekly-tokens' "${2:-}"
+        WEEKLY_TOKENS="${2}"
+        shift 2
+        ;;
+      --copilot-monthly-requests)
+        require_arg '--copilot-monthly-requests' "${2:-}"
+        COPILOT_MONTHLY_REQUESTS="${2}"
+        shift 2
+        ;;
       --calibrate)
         CALIBRATE_FLAGS=$((CALIBRATE_FLAGS + 1))
         CALIBRATE_ENABLED='true'
@@ -1090,6 +1501,15 @@ parse_start_like_args() {
       --snapshot-interval)
         require_arg '--snapshot-interval' "${2:-}"
         SNAPSHOT_INTERVAL="${2}"
+        shift 2
+        ;;
+      --ignore-budget)
+        IGNORE_BUDGET='true'
+        shift
+        ;;
+      --config-file)
+        require_arg '--config-file' "${2:-}"
+        CONFIG_FILE="${2}"
         shift 2
         ;;
       --projects-file)
@@ -1116,11 +1536,21 @@ parse_start_like_args() {
         shift 2
         ;;
       --codex)
+        if [[ "${cli_provider_flags}" == '0' ]]; then
+          ENABLE_CODEX=0
+          ENABLE_COPILOT=0
+          cli_provider_flags=1
+        fi
         PROVIDER_FLAGS_SET=1
         ENABLE_CODEX=1
         shift
         ;;
       --copilot)
+        if [[ "${cli_provider_flags}" == '0' ]]; then
+          ENABLE_CODEX=0
+          ENABLE_COPILOT=0
+          cli_provider_flags=1
+        fi
         PROVIDER_FLAGS_SET=1
         ENABLE_COPILOT=1
         shift
@@ -1313,6 +1743,8 @@ start_cmd() {
 }
 
 status_cmd() {
+  apply_config_defaults_once
+
   WORKSPACE="$(resolve_workspace "${WORKSPACE}")"
   local target_path container generated_exists docker_status current_tmp current_render current_projects current_summary current_hash current_image_id drift='none'
   target_path="$(target_config_path "${WORKSPACE}")"

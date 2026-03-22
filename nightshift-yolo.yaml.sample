@@ -1,0 +1,18 @@
+providers:
+  codex: false
+  copilot: true
+
+budget:
+  max_percent: 80
+  reserve_percent: 20
+  billing_mode: subscription
+  calibrate_enabled: true
+  snapshot_interval: 30m
+  copilot_monthly_requests: 1200
+
+projects:
+  include: []
+  exclude: []
+
+run:
+  ignore_budget: false

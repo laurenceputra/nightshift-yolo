@@ -95,7 +95,16 @@ assert_contains "${success_output}" 'PASS Docker daemon'
 assert_contains "${success_output}" 'PASS Copilot auth files'
 assert_contains "${success_output}" 'PASS GitHub auth'
 assert_contains "${success_output}" 'PASS Nightshift dry-run'
-assert_contains "${success_output}" 'WARN SSH agent'
+assert_contains "${success_output}" 'WARN SSH auth'
+
+make_repo "${WORKDIR}/ssh-container" "$(recent_iso 1)"
+git -C "${WORKDIR}/ssh-container" remote add origin git@github.com:example/ssh-container.git
+mkdir -p "${HOME}/.ssh"
+printf 'fake-private-key\n' > "${HOME}/.ssh/id_ed25519"
+
+container_ssh_output="$("${ROOT}/bin/nightshift-yolo" preflight --workspace "${WORKDIR}" --codex --include ssh-container)"
+assert_contains "${container_ssh_output}" 'Preflight: PASS'
+assert_contains "${container_ssh_output}" 'PASS SSH auth'
 
 rm -rf "${HOME}/.copilot"
 

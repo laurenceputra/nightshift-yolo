@@ -34,11 +34,34 @@ assert_contains "${default_config}" 'calibrate_enabled: true'
 assert_contains "${default_config}" 'snapshot_interval: 30m'
 assert_contains "${default_config}" '    - codex'
 assert_contains "${default_config}" '    - copilot'
+assert_contains "${default_config}" '  claude:'
+assert_contains "${default_config}" '    enabled: false'
+assert_contains "${default_config}" "  - path: '/workspace/active-a'"
+assert_contains "${default_config}" "  - path: '/workspace/active-b'"
 assert_contains "${default_projects}" 'active-a'
 assert_contains "${default_projects}" 'active-b'
 assert_not_contains "${default_projects}" 'stale'
 assert_contains "${default_summary}" 'provider_preference=codex,copilot'
 assert_contains "${default_summary}" 'project_count=2'
+
+copilot_budget_out="${WORKDIR}/copilot-budget.yaml"
+copilot_budget_summary="${WORKDIR}/copilot-budget-summary.env"
+"${ROOT}/scripts/generate-config.sh" \
+  --workspace "${WORKDIR}" \
+  --days 45 \
+  --output "${copilot_budget_out}" \
+  --summary-output "${copilot_budget_summary}" \
+  --copilot \
+  --weekly-tokens 900000 \
+  --copilot-monthly-requests 1200
+
+copilot_budget_config="$(<"${copilot_budget_out}")"
+copilot_budget_summary_data="$(<"${copilot_budget_summary}")"
+assert_contains "${copilot_budget_config}" 'weekly_tokens: 900000'
+assert_contains "${copilot_budget_config}" $'  per_provider:\n    copilot: 300'
+assert_contains "${copilot_budget_summary_data}" 'budget_weekly_tokens=900000'
+assert_contains "${copilot_budget_summary_data}" 'budget_copilot_monthly_requests=1200'
+assert_contains "${copilot_budget_summary_data}" 'budget_copilot_weekly_budget=300'
 
 manifest="${WORKDIR}/projects.txt.manifest"
 cat > "${manifest}" <<EOF
@@ -63,6 +86,8 @@ filtered_config="$(<"${filtered_out}")"
 filtered_list="$(<"${filtered_projects}")"
 assert_contains "${filtered_config}" 'data_path: "~/.copilot"'
 assert_not_contains "${filtered_config}" 'data_path: "~/.codex"'
+assert_contains "${filtered_config}" $'  codex:\n    enabled: false'
+assert_contains "${filtered_config}" "  - path: '/workspace/active-a'"
 assert_contains "${filtered_list}" 'active-a'
 assert_not_contains "${filtered_list}" 'active-b'
 
