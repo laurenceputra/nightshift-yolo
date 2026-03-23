@@ -41,8 +41,13 @@ run:
 EOF
 
 yaml_output="$("${ROOT}/bin/nightshift-yolo" config --workspace "${WORKDIR}" --config-file "${CONFIG_FILE}")"
-assert_contains "${yaml_output}" 'Providers: copilot'
-assert_contains "${yaml_output}" 'Budget: mode=daily max=70% reserve=10% billing=api calibrate=false snapshot=45m'
+assert_contains "${yaml_output}" 'Providers enabled: copilot'
+assert_contains "${yaml_output}" 'Budget mode: daily'
+assert_contains "${yaml_output}" 'Budget max percent: 70%'
+assert_contains "${yaml_output}" 'Budget reserve percent: 10%'
+assert_contains "${yaml_output}" 'Budget billing mode: api'
+assert_contains "${yaml_output}" 'Budget calibrate enabled: false'
+assert_contains "${yaml_output}" 'Budget snapshot interval: 45m'
 assert_contains "${yaml_output}" 'weekly_tokens: 900000'
 assert_contains "${yaml_output}" 'copilot: 300'
 assert_contains "${yaml_output}" '  - active-a'
@@ -56,10 +61,10 @@ env_override_output="$(
   NIGHTSHIFT_YOLO_MAX_PERCENT=85 \
   "${ROOT}/bin/nightshift-yolo" config --workspace "${WORKDIR}" --config-file "${CONFIG_FILE}"
 )"
-assert_contains "${env_override_output}" 'Budget: mode=daily max=85% reserve=10% billing=api calibrate=false snapshot=45m'
+assert_contains "${env_override_output}" 'Budget max percent: 85%'
 
 cli_override_output="$(
   NIGHTSHIFT_YOLO_MAX_PERCENT=85 \
   "${ROOT}/bin/nightshift-yolo" config --workspace "${WORKDIR}" --config-file "${CONFIG_FILE}" --max-percent 90
 )"
-assert_contains "${cli_override_output}" 'Budget: mode=daily max=90% reserve=10% billing=api calibrate=false snapshot=45m'
+assert_contains "${cli_override_output}" 'Budget max percent: 90%'

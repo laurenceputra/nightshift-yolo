@@ -90,12 +90,45 @@ DOCKER_STUB_CONTAINER_STATUS=running "${ROOT}/bin/nightshift-yolo" start --works
 
 status_output="$(DOCKER_STUB_CONTAINER_STATUS=running "${ROOT}/bin/nightshift-yolo" status --workspace "${WORKDIR}")"
 assert_contains "${status_output}" 'Container status: running'
-assert_contains "${status_output}" 'Providers: codex, copilot'
-assert_contains "${status_output}" 'Budget: mode=daily max=80% reserve=20% billing=subscription calibrate=true snapshot=30m'
+assert_contains "${status_output}" 'Last launch event: start.launch'
+assert_contains "${status_output}" 'Last launch status: success'
+assert_contains "${status_output}" 'Providers enabled: codex, copilot'
+assert_contains "${status_output}" 'Budget mode: daily'
+assert_contains "${status_output}" 'Budget max percent: 80%'
 assert_contains "${status_output}" 'Last generated config exists: yes'
-assert_contains "${status_output}" 'Drift: none'
+assert_contains "${status_output}" 'Drift status: none'
 
 drift_output="$(NIGHTSHIFT_YOLO_MAX_PERCENT=70 DOCKER_STUB_CONTAINER_STATUS=running "${ROOT}/bin/nightshift-yolo" status --workspace "${WORKDIR}")"
-assert_contains "${drift_output}" 'Drift: config, budget'
+assert_contains "${drift_output}" 'Drift status: config_hash, budget'
 assert_contains "${drift_output}" 'Current would-be values:'
-assert_contains "${drift_output}" 'max=70%'
+assert_contains "${drift_output}" 'Budget max percent: 70%'
+
+state_file="$(find "${XDG_STATE_HOME}/nightshift-yolo" -name last-launch.env -print -quit)"
+launch_projects_file="$(find "${XDG_STATE_HOME}/nightshift-yolo" -name last-launch-projects.txt -print -quit)"
+target_config="$(find "${XDG_STATE_HOME}/nightshift-yolo" -path '*/home/.config/nightshift/config.yaml' -print -quit)"
+config_hash="$(sha256sum "${target_config}" | cut -d' ' -f1)"
+
+cat > "${state_file}" <<EOF
+LAUNCH_WORKSPACE=${WORKDIR}
+LAUNCH_CONTAINER=nightshift-yolo-$(basename "${WORKDIR}")-$(printf '%s' "${WORKDIR}" | sha256sum | cut -c1-12)
+LAUNCH_AT=2026-03-23T00:00:00Z
+LAUNCH_CONFIG_HASH=${config_hash}
+LAUNCH_IMAGE_REF=nightshift-yolo:local
+LAUNCH_IMAGE_ID=sha256:status-image
+LAUNCH_BUDGET_MODE=daily
+LAUNCH_BUDGET_MAX_PERCENT=80
+LAUNCH_BUDGET_RESERVE_PERCENT=20
+LAUNCH_BUDGET_BILLING_MODE=subscription
+LAUNCH_BUDGET_CALIBRATE_ENABLED=true
+LAUNCH_BUDGET_SNAPSHOT_INTERVAL=30m
+LAUNCH_PROVIDER_PREFERENCE=codex,copilot
+LAUNCH_ENABLED_PROVIDERS=codex,copilot
+LAUNCH_PROJECT_COUNT=1
+EOF
+printf 'active\n' > "${launch_projects_file}"
+
+compat_output="$(DOCKER_STUB_CONTAINER_STATUS=running "${ROOT}/bin/nightshift-yolo" status --workspace "${WORKDIR}")"
+assert_contains "${compat_output}" 'Last launch event: start.launch'
+assert_contains "${compat_output}" 'Last launch status: success'
+assert_contains "${compat_output}" 'Last successful launch: 2026-03-23T00:00:00Z'
+assert_contains "${compat_output}" 'Providers enabled: codex, copilot'

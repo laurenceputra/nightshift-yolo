@@ -24,8 +24,8 @@ env_output="$(
   "${ROOT}/bin/nightshift-yolo" config --workspace "${WORKDIR}" --codex
 )"
 
-assert_contains "${env_output}" 'Providers: codex'
-assert_contains "${env_output}" 'calibrate=false'
+assert_contains "${env_output}" 'Providers enabled: codex'
+assert_contains "${env_output}" 'Budget calibrate enabled: false'
 assert_contains "${env_output}" 'manual-only'
 
 cli_replace_output="$(

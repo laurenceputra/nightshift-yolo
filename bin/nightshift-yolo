@@ -104,6 +104,9 @@ PREFLIGHT_FAILED=0
 PREFLIGHT_WARNINGS=0
 
 SUMMARY_WORKSPACE=""
+SUMMARY_EVENT_NAME=""
+SUMMARY_EVENT_STATUS=""
+SUMMARY_RUNTIME_WORKSPACE=""
 SUMMARY_BUDGET_MODE=""
 SUMMARY_BUDGET_MAX_PERCENT=""
 SUMMARY_BUDGET_RESERVE_PERCENT=""
@@ -752,6 +755,9 @@ selected_image_id() {
 
 init_summary() {
   SUMMARY_WORKSPACE=""
+  SUMMARY_EVENT_NAME=""
+  SUMMARY_EVENT_STATUS=""
+  SUMMARY_RUNTIME_WORKSPACE=""
   SUMMARY_BUDGET_MODE=""
   SUMMARY_BUDGET_MAX_PERCENT=""
   SUMMARY_BUDGET_RESERVE_PERCENT=""
@@ -764,6 +770,20 @@ init_summary() {
   SUMMARY_PROJECTS=()
 }
 
+append_summary_provider_values() {
+  local value="$1"
+  local provider
+  if [[ "${value}" == *,* ]]; then
+    IFS=',' read -r -a split_values <<< "${value}"
+    for provider in "${split_values[@]}"; do
+      [[ -n "${provider}" ]] && SUMMARY_ENABLED_PROVIDERS+=("${provider}")
+    done
+    return
+  fi
+
+  [[ -n "${value}" ]] && SUMMARY_ENABLED_PROVIDERS+=("${value}")
+}
+
 load_summary() {
   local summary_file="$1"
   init_summary
@@ -771,8 +791,15 @@ load_summary() {
     local key="${line%%=*}"
     local value="${line#*=}"
     case "${key}" in
-      workspace)
+      event_name)
+        SUMMARY_EVENT_NAME="${value}"
+        ;;
+      event_status)
+        SUMMARY_EVENT_STATUS="${value}"
+        ;;
+      runtime_workspace|workspace)
         SUMMARY_WORKSPACE="${value}"
+        SUMMARY_RUNTIME_WORKSPACE="${value}"
         ;;
       budget_mode)
         SUMMARY_BUDGET_MODE="${value}"
@@ -796,16 +823,29 @@ load_summary() {
         SUMMARY_PROVIDER_PREFERENCE="${value}"
         ;;
       provider_enabled)
-        SUMMARY_ENABLED_PROVIDERS+=("${value}")
+        append_summary_provider_values "${value}"
         ;;
       project_count)
         SUMMARY_PROJECT_COUNT="${value}"
         ;;
-      project)
+      project_path|project)
         SUMMARY_PROJECTS+=("${value}")
         ;;
     esac
   done < "${summary_file}"
+
+  if [[ -z "${SUMMARY_EVENT_NAME}" ]]; then
+    SUMMARY_EVENT_NAME='config.generated'
+  fi
+  if [[ -z "${SUMMARY_EVENT_STATUS}" ]]; then
+    SUMMARY_EVENT_STATUS='ready'
+  fi
+  if [[ -z "${SUMMARY_RUNTIME_WORKSPACE}" ]]; then
+    SUMMARY_RUNTIME_WORKSPACE="${SUMMARY_WORKSPACE}"
+  fi
+  if [[ -z "${SUMMARY_PROVIDER_PREFERENCE}" && "${#SUMMARY_ENABLED_PROVIDERS[@]}" -gt 0 ]]; then
+    SUMMARY_PROVIDER_PREFERENCE="$(join_csv "${SUMMARY_ENABLED_PROVIDERS[@]}")"
+  fi
 }
 
 print_projects() {
@@ -820,24 +860,59 @@ print_projects() {
   done
 }
 
+humanize_csv() {
+  local csv="$1"
+  if [[ -z "${csv}" ]]; then
+    printf 'none'
+    return
+  fi
+  printf '%s' "${csv//,/, }"
+}
+
+print_provider_settings() {
+  local enabled_csv="$1"
+  local preference_csv="$2"
+  printf 'Providers enabled: %s\n' "$(humanize_csv "${enabled_csv}")"
+  printf 'Provider preference: %s\n' "$(humanize_csv "${preference_csv}")"
+}
+
+print_budget_settings() {
+  local mode="$1"
+  local max_percent="$2"
+  local reserve_percent="$3"
+  local billing_mode="$4"
+  local calibrate_enabled="$5"
+  local snapshot_interval="$6"
+  printf 'Budget mode: %s\n' "${mode}"
+  printf 'Budget max percent: %s%%\n' "${max_percent}"
+  printf 'Budget reserve percent: %s%%\n' "${reserve_percent}"
+  printf 'Budget billing mode: %s\n' "${billing_mode}"
+  printf 'Budget calibrate enabled: %s\n' "${calibrate_enabled}"
+  printf 'Budget snapshot interval: %s\n' "${snapshot_interval}"
+}
+
 print_effective_summary() {
   local ws="$1"
   local config_path="$2"
   local config_status="$3"
-  printf 'Workspace: %s\n' "${ws}"
-  printf 'Providers: %s\n' "$(join_human "${SUMMARY_ENABLED_PROVIDERS[@]}")"
-  printf 'Provider preference: %s\n' "${SUMMARY_PROVIDER_PREFERENCE//,/, }"
-  printf 'Budget: mode=%s max=%s reserve=%s billing=%s calibrate=%s snapshot=%s\n' \
+  local runtime_workspace enabled_providers_csv
+  runtime_workspace="${SUMMARY_RUNTIME_WORKSPACE:-${ws}}"
+  enabled_providers_csv="$(join_csv "${SUMMARY_ENABLED_PROVIDERS[@]}")"
+  printf 'Event: %s\n' "${SUMMARY_EVENT_NAME}"
+  printf 'Event status: %s\n' "${SUMMARY_EVENT_STATUS}"
+  printf 'Workspace root: %s\n' "${runtime_workspace}"
+  print_provider_settings "${enabled_providers_csv}" "${SUMMARY_PROVIDER_PREFERENCE}"
+  print_budget_settings \
     "${SUMMARY_BUDGET_MODE}" \
-    "${SUMMARY_BUDGET_MAX_PERCENT}%" \
-    "${SUMMARY_BUDGET_RESERVE_PERCENT}%" \
+    "${SUMMARY_BUDGET_MAX_PERCENT}" \
+    "${SUMMARY_BUDGET_RESERVE_PERCENT}" \
     "${SUMMARY_BUDGET_BILLING_MODE}" \
     "${SUMMARY_BUDGET_CALIBRATE_ENABLED}" \
     "${SUMMARY_BUDGET_SNAPSHOT_INTERVAL}"
   printf 'Generated config path: %s\n' "${config_path}"
   printf 'Generated config status: %s\n' "${config_status}"
-  printf 'Active projects: %s\n' "${SUMMARY_PROJECT_COUNT}"
-  printf 'Final project list:\n'
+  printf 'Project count: %s\n' "${SUMMARY_PROJECT_COUNT}"
+  printf 'Project paths:\n'
   print_projects '  - '
 }
 
@@ -1213,7 +1288,7 @@ print_preflight_report() {
     overall='PASS (with warnings)'
   fi
 
-  printf 'Preflight: %s\n' "${overall}"
+  printf 'Preflight status: %s\n' "${overall}"
   local item status name detail fix
   for item in "${PREFLIGHT_RESULTS[@]}"; do
     IFS='|' read -r status name detail fix <<< "${item}"
@@ -1229,6 +1304,48 @@ print_preflight_report() {
   print_versions
 }
 
+init_launch_state() {
+  LAUNCH_EVENT_NAME=""
+  LAUNCH_EVENT_STATUS=""
+  LAUNCH_EVENT_AT=""
+  LAUNCH_RUNTIME_WORKSPACE=""
+  LAUNCH_RUNTIME_CONTAINER=""
+  LAUNCH_RUNTIME_CONFIG_HASH=""
+  LAUNCH_RUNTIME_IMAGE_REF=""
+  LAUNCH_RUNTIME_IMAGE_ID=""
+  LAUNCH_PROVIDER_ENABLED=""
+  LAUNCH_PROVIDER_PREFERENCE=""
+  LAUNCH_BUDGET_MODE=""
+  LAUNCH_BUDGET_MAX_PERCENT=""
+  LAUNCH_BUDGET_RESERVE_PERCENT=""
+  LAUNCH_BUDGET_BILLING_MODE=""
+  LAUNCH_BUDGET_CALIBRATE_ENABLED=""
+  LAUNCH_BUDGET_SNAPSHOT_INTERVAL=""
+  LAUNCH_PROJECT_COUNT=""
+  LAUNCH_WORKSPACE=""
+  LAUNCH_CONTAINER=""
+  LAUNCH_AT=""
+  LAUNCH_CONFIG_HASH=""
+  LAUNCH_IMAGE_REF=""
+  LAUNCH_IMAGE_ID=""
+  LAUNCH_ENABLED_PROVIDERS=""
+}
+
+normalize_launch_state() {
+  LAUNCH_EVENT_NAME="${LAUNCH_EVENT_NAME:-start.launch}"
+  LAUNCH_EVENT_STATUS="${LAUNCH_EVENT_STATUS:-success}"
+  LAUNCH_EVENT_AT="${LAUNCH_EVENT_AT:-${LAUNCH_AT:-}}"
+  LAUNCH_RUNTIME_WORKSPACE="${LAUNCH_RUNTIME_WORKSPACE:-${LAUNCH_WORKSPACE:-}}"
+  LAUNCH_RUNTIME_CONTAINER="${LAUNCH_RUNTIME_CONTAINER:-${LAUNCH_CONTAINER:-}}"
+  LAUNCH_RUNTIME_CONFIG_HASH="${LAUNCH_RUNTIME_CONFIG_HASH:-${LAUNCH_CONFIG_HASH:-}}"
+  LAUNCH_RUNTIME_IMAGE_REF="${LAUNCH_RUNTIME_IMAGE_REF:-${LAUNCH_IMAGE_REF:-}}"
+  LAUNCH_RUNTIME_IMAGE_ID="${LAUNCH_RUNTIME_IMAGE_ID:-${LAUNCH_IMAGE_ID:-}}"
+  LAUNCH_PROVIDER_ENABLED="${LAUNCH_PROVIDER_ENABLED:-${LAUNCH_ENABLED_PROVIDERS:-}}"
+  if [[ -z "${LAUNCH_PROVIDER_PREFERENCE}" ]]; then
+    LAUNCH_PROVIDER_PREFERENCE="${LAUNCH_PROVIDER_ENABLED}"
+  fi
+}
+
 write_launch_state() {
   local ws="$1"
   local projects_src="$2"
@@ -1242,12 +1359,14 @@ write_launch_state() {
   cp "${projects_src}" "${launch_projects_file}"
 
   {
-    printf 'LAUNCH_WORKSPACE=%q\n' "${ws}"
-    printf 'LAUNCH_CONTAINER=%q\n' "$(container_name "${ws}")"
-    printf 'LAUNCH_AT=%q\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    printf 'LAUNCH_CONFIG_HASH=%q\n' "${config_hash}"
-    printf 'LAUNCH_IMAGE_REF=%q\n' "${IMAGE}"
-    printf 'LAUNCH_IMAGE_ID=%q\n' "${image_id}"
+    printf 'LAUNCH_EVENT_NAME=%q\n' 'start.launch'
+    printf 'LAUNCH_EVENT_STATUS=%q\n' 'success'
+    printf 'LAUNCH_EVENT_AT=%q\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf 'LAUNCH_RUNTIME_WORKSPACE=%q\n' "${SUMMARY_RUNTIME_WORKSPACE:-${ws}}"
+    printf 'LAUNCH_RUNTIME_CONTAINER=%q\n' "$(container_name "${ws}")"
+    printf 'LAUNCH_RUNTIME_CONFIG_HASH=%q\n' "${config_hash}"
+    printf 'LAUNCH_RUNTIME_IMAGE_REF=%q\n' "${IMAGE}"
+    printf 'LAUNCH_RUNTIME_IMAGE_ID=%q\n' "${image_id}"
     printf 'LAUNCH_BUDGET_MODE=%q\n' "${SUMMARY_BUDGET_MODE}"
     printf 'LAUNCH_BUDGET_MAX_PERCENT=%q\n' "${SUMMARY_BUDGET_MAX_PERCENT}"
     printf 'LAUNCH_BUDGET_RESERVE_PERCENT=%q\n' "${SUMMARY_BUDGET_RESERVE_PERCENT}"
@@ -1255,7 +1374,7 @@ write_launch_state() {
     printf 'LAUNCH_BUDGET_CALIBRATE_ENABLED=%q\n' "${SUMMARY_BUDGET_CALIBRATE_ENABLED}"
     printf 'LAUNCH_BUDGET_SNAPSHOT_INTERVAL=%q\n' "${SUMMARY_BUDGET_SNAPSHOT_INTERVAL}"
     printf 'LAUNCH_PROVIDER_PREFERENCE=%q\n' "${SUMMARY_PROVIDER_PREFERENCE}"
-    printf 'LAUNCH_ENABLED_PROVIDERS=%q\n' "$(join_csv "${SUMMARY_ENABLED_PROVIDERS[@]}")"
+    printf 'LAUNCH_PROVIDER_ENABLED=%q\n' "$(join_csv "${SUMMARY_ENABLED_PROVIDERS[@]}")"
     printf 'LAUNCH_PROJECT_COUNT=%q\n' "${SUMMARY_PROJECT_COUNT}"
   } > "${state_file}"
 }
@@ -1267,8 +1386,10 @@ load_launch_state() {
   if [[ ! -f "${state_file}" ]]; then
     return 1
   fi
+  init_launch_state
   # shellcheck disable=SC1090
   source "${state_file}"
+  normalize_launch_state
   return 0
 }
 
@@ -1773,25 +1894,26 @@ status_cmd() {
   current_hash="$(file_sha256 "${current_render}")"
   load_summary "${current_summary}"
 
-  printf 'Workspace: %s\n' "${WORKSPACE}"
+  printf 'Workspace root: %s\n' "${WORKSPACE}"
   printf 'Container: %s\n' "${container}"
   printf 'Container status: %s\n' "${docker_status}"
   printf 'Generated config path: %s\n' "${target_path}"
   printf 'Last generated config exists: %s\n' "${generated_exists}"
 
   if load_launch_state "${WORKSPACE}"; then
-    printf 'Last successful launch: %s\n' "${LAUNCH_AT}"
-    printf 'Providers: %s\n' "${LAUNCH_ENABLED_PROVIDERS//,/, }"
-    printf 'Provider preference: %s\n' "${LAUNCH_PROVIDER_PREFERENCE//,/, }"
-    printf 'Budget: mode=%s max=%s reserve=%s billing=%s calibrate=%s snapshot=%s\n' \
+    printf 'Last launch event: %s\n' "${LAUNCH_EVENT_NAME}"
+    printf 'Last launch status: %s\n' "${LAUNCH_EVENT_STATUS}"
+    printf 'Last successful launch: %s\n' "${LAUNCH_EVENT_AT}"
+    print_provider_settings "${LAUNCH_PROVIDER_ENABLED}" "${LAUNCH_PROVIDER_PREFERENCE}"
+    print_budget_settings \
       "${LAUNCH_BUDGET_MODE}" \
-      "${LAUNCH_BUDGET_MAX_PERCENT}%" \
-      "${LAUNCH_BUDGET_RESERVE_PERCENT}%" \
+      "${LAUNCH_BUDGET_MAX_PERCENT}" \
+      "${LAUNCH_BUDGET_RESERVE_PERCENT}" \
       "${LAUNCH_BUDGET_BILLING_MODE}" \
       "${LAUNCH_BUDGET_CALIBRATE_ENABLED}" \
       "${LAUNCH_BUDGET_SNAPSHOT_INTERVAL}"
-    printf 'Active projects: %s\n' "${LAUNCH_PROJECT_COUNT}"
-    printf 'Launch-time project list:\n'
+    printf 'Project count: %s\n' "${LAUNCH_PROJECT_COUNT}"
+    printf 'Launch-time project paths:\n'
     if [[ -s "$(launch_projects_path "${WORKSPACE}")" ]]; then
       while IFS= read -r project || [[ -n "${project}" ]]; do
         printf '  - %s\n' "${project}"
@@ -1801,23 +1923,23 @@ status_cmd() {
     fi
 
     drift='none'
-    if [[ "${LAUNCH_CONFIG_HASH}" != "${current_hash}" ]]; then
-      append_drift 'config'
+    if [[ "${LAUNCH_RUNTIME_CONFIG_HASH}" != "${current_hash}" ]]; then
+      append_drift 'config_hash'
     fi
-    if [[ "${LAUNCH_PROVIDER_PREFERENCE}" != "${SUMMARY_PROVIDER_PREFERENCE}" || "${LAUNCH_ENABLED_PROVIDERS}" != "$(join_csv "${SUMMARY_ENABLED_PROVIDERS[@]}")" ]]; then
+    if [[ "${LAUNCH_PROVIDER_PREFERENCE}" != "${SUMMARY_PROVIDER_PREFERENCE}" || "${LAUNCH_PROVIDER_ENABLED}" != "$(join_csv "${SUMMARY_ENABLED_PROVIDERS[@]}")" ]]; then
       append_drift 'providers'
     fi
     if [[ "${LAUNCH_BUDGET_MODE}|${LAUNCH_BUDGET_MAX_PERCENT}|${LAUNCH_BUDGET_RESERVE_PERCENT}|${LAUNCH_BUDGET_BILLING_MODE}|${LAUNCH_BUDGET_CALIBRATE_ENABLED}|${LAUNCH_BUDGET_SNAPSHOT_INTERVAL}" != "${SUMMARY_BUDGET_MODE}|${SUMMARY_BUDGET_MAX_PERCENT}|${SUMMARY_BUDGET_RESERVE_PERCENT}|${SUMMARY_BUDGET_BILLING_MODE}|${SUMMARY_BUDGET_CALIBRATE_ENABLED}|${SUMMARY_BUDGET_SNAPSHOT_INTERVAL}" ]]; then
       append_drift 'budget'
     fi
     if ! compare_project_lists "$(launch_projects_path "${WORKSPACE}")" "${current_projects}"; then
-      append_drift 'projects'
+      append_drift 'project_paths'
     fi
-    if [[ -n "${LAUNCH_IMAGE_ID:-}" && -n "${current_image_id}" && "${LAUNCH_IMAGE_ID}" != "${current_image_id}" ]]; then
-      append_drift 'image'
+    if [[ -n "${LAUNCH_RUNTIME_IMAGE_ID:-}" && -n "${current_image_id}" && "${LAUNCH_RUNTIME_IMAGE_ID}" != "${current_image_id}" ]]; then
+      append_drift 'image_id'
     fi
 
-    printf 'Drift: %s\n' "${drift}"
+    printf 'Drift status: %s\n' "${drift}"
     if [[ "${drift}" != 'none' ]]; then
       printf 'Current would-be values:\n'
       print_effective_summary "${WORKSPACE}" "${target_path}" 'not written (status comparison only)'
