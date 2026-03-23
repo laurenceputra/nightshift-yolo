@@ -88,6 +88,42 @@ chmod +x "${FAKE_BIN}/docker" "${FAKE_BIN}/gh"
 
 DOCKER_STUB_CONTAINER_STATUS=running "${ROOT}/bin/nightshift-yolo" start --workspace "${WORKDIR}" >/dev/null
 
+state_file="$(find "${XDG_STATE_HOME}/nightshift-yolo" -name last-launch.env -print -quit)"
+launch_projects_file="$(find "${XDG_STATE_HOME}/nightshift-yolo" -name last-launch-projects.txt -print -quit)"
+target_config="$(find "${XDG_STATE_HOME}/nightshift-yolo" -path '*/home/.config/nightshift/config.yaml' -print -quit)"
+config_hash="$(sha256sum "${target_config}" | cut -d' ' -f1)"
+container_name="nightshift-yolo-$(basename "${WORKDIR}")-$(printf '%s' "${WORKDIR}" | sha256sum | cut -c1-12)"
+state_contents="$(<"${state_file}")"
+
+assert_contains "${state_contents}" 'LAUNCH_RUNTIME_WORKSPACE='
+assert_contains "${state_contents}" 'LAUNCH_RUNTIME_CONTAINER='
+assert_contains "${state_contents}" 'LAUNCH_RUNTIME_CONFIG_HASH='
+assert_contains "${state_contents}" 'LAUNCH_RUNTIME_IMAGE_REF='
+assert_contains "${state_contents}" 'LAUNCH_RUNTIME_IMAGE_ID='
+assert_contains "${state_contents}" 'LAUNCH_PROVIDER_ENABLED='
+assert_contains "${state_contents}" 'LAUNCH_WORKSPACE='
+assert_contains "${state_contents}" 'LAUNCH_CONTAINER='
+assert_contains "${state_contents}" 'LAUNCH_AT='
+assert_contains "${state_contents}" 'LAUNCH_CONFIG_HASH='
+assert_contains "${state_contents}" 'LAUNCH_IMAGE_REF='
+assert_contains "${state_contents}" 'LAUNCH_IMAGE_ID='
+assert_contains "${state_contents}" 'LAUNCH_ENABLED_PROVIDERS='
+
+# shellcheck disable=SC1090
+source "${state_file}"
+[[ "${LAUNCH_RUNTIME_WORKSPACE}" == "${WORKDIR}" ]] || { echo 'Expected normalized launch workspace to match.' >&2; exit 1; }
+[[ "${LAUNCH_RUNTIME_CONTAINER}" == "${container_name}" ]] || { echo 'Expected normalized launch container to match.' >&2; exit 1; }
+[[ "${LAUNCH_RUNTIME_CONFIG_HASH}" == "${config_hash}" ]] || { echo 'Expected normalized launch config hash to match.' >&2; exit 1; }
+[[ "${LAUNCH_RUNTIME_IMAGE_REF}" == 'nightshift-yolo:local' ]] || { echo 'Expected normalized launch image ref to match.' >&2; exit 1; }
+[[ "${LAUNCH_RUNTIME_IMAGE_ID}" == 'sha256:status-image' ]] || { echo 'Expected normalized launch image id to match.' >&2; exit 1; }
+[[ "${LAUNCH_PROVIDER_ENABLED}" == 'codex,copilot' ]] || { echo 'Expected normalized enabled providers to match.' >&2; exit 1; }
+[[ "${LAUNCH_WORKSPACE}" == "${WORKDIR}" ]] || { echo 'Expected legacy launch workspace to match.' >&2; exit 1; }
+[[ "${LAUNCH_CONTAINER}" == "${container_name}" ]] || { echo 'Expected legacy launch container to match.' >&2; exit 1; }
+[[ "${LAUNCH_CONFIG_HASH}" == "${config_hash}" ]] || { echo 'Expected legacy launch config hash to match.' >&2; exit 1; }
+[[ "${LAUNCH_IMAGE_REF}" == 'nightshift-yolo:local' ]] || { echo 'Expected legacy launch image ref to match.' >&2; exit 1; }
+[[ "${LAUNCH_IMAGE_ID}" == 'sha256:status-image' ]] || { echo 'Expected legacy launch image id to match.' >&2; exit 1; }
+[[ "${LAUNCH_ENABLED_PROVIDERS}" == 'codex,copilot' ]] || { echo 'Expected legacy enabled providers to match.' >&2; exit 1; }
+
 status_output="$(DOCKER_STUB_CONTAINER_STATUS=running "${ROOT}/bin/nightshift-yolo" status --workspace "${WORKDIR}")"
 assert_contains "${status_output}" 'Container status: running'
 assert_contains "${status_output}" 'Last launch event: start.launch'
@@ -102,11 +138,6 @@ drift_output="$(NIGHTSHIFT_YOLO_MAX_PERCENT=70 DOCKER_STUB_CONTAINER_STATUS=runn
 assert_contains "${drift_output}" 'Drift status: config_hash, budget'
 assert_contains "${drift_output}" 'Current would-be values:'
 assert_contains "${drift_output}" 'Budget max percent: 70%'
-
-state_file="$(find "${XDG_STATE_HOME}/nightshift-yolo" -name last-launch.env -print -quit)"
-launch_projects_file="$(find "${XDG_STATE_HOME}/nightshift-yolo" -name last-launch-projects.txt -print -quit)"
-target_config="$(find "${XDG_STATE_HOME}/nightshift-yolo" -path '*/home/.config/nightshift/config.yaml' -print -quit)"
-config_hash="$(sha256sum "${target_config}" | cut -d' ' -f1)"
 
 cat > "${state_file}" <<EOF
 LAUNCH_WORKSPACE=${WORKDIR}

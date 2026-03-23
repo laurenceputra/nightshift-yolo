@@ -255,7 +255,7 @@ Warnings do not block `start`, but hard failures do.
 
 `nightshift-yolo status` reports the workspace path, container name, current container status, the last generated config path, the last launch event metadata, normalized provider/budget/project fields, and whether those values drift from what the launcher would generate now for the workspace.
 
-Launcher state is persisted under `last-launch.env` using normalized categories such as `LAUNCH_EVENT_*`, `LAUNCH_RUNTIME_*`, `LAUNCH_PROVIDER_*`, `LAUNCH_BUDGET_*`, and `LAUNCH_PROJECT_COUNT`. The CLI surfaces the same taxonomy with labels like `Providers enabled`, `Budget max percent`, and `Project paths`.
+Launcher state is persisted under `last-launch.env` using normalized categories such as `LAUNCH_EVENT_*`, `LAUNCH_RUNTIME_*`, `LAUNCH_PROVIDER_*`, `LAUNCH_BUDGET_*`, and `LAUNCH_PROJECT_COUNT`. For upgrade safety, the file also keeps legacy aliases like `LAUNCH_WORKSPACE`, `LAUNCH_CONFIG_HASH`, and `LAUNCH_ENABLED_PROVIDERS` so older automation can continue sourcing the same state file. The CLI surfaces the same taxonomy with labels like `Providers enabled`, `Budget max percent`, and `Project paths`.
 
 ## Requirements
 

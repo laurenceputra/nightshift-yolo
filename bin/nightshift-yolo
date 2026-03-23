@@ -1351,9 +1351,13 @@ write_launch_state() {
   local projects_src="$2"
   local config_hash="$3"
   local image_id="$4"
-  local state_file launch_projects_file
+  local state_file launch_projects_file event_at runtime_workspace runtime_container provider_enabled
   state_file="$(launch_state_path "${ws}")"
   launch_projects_file="$(launch_projects_path "${ws}")"
+  event_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  runtime_workspace="${SUMMARY_RUNTIME_WORKSPACE:-${ws}}"
+  runtime_container="$(container_name "${ws}")"
+  provider_enabled="$(join_csv "${SUMMARY_ENABLED_PROVIDERS[@]}")"
 
   mkdir -p "$(dirname "${state_file}")"
   cp "${projects_src}" "${launch_projects_file}"
@@ -1361,9 +1365,9 @@ write_launch_state() {
   {
     printf 'LAUNCH_EVENT_NAME=%q\n' 'start.launch'
     printf 'LAUNCH_EVENT_STATUS=%q\n' 'success'
-    printf 'LAUNCH_EVENT_AT=%q\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    printf 'LAUNCH_RUNTIME_WORKSPACE=%q\n' "${SUMMARY_RUNTIME_WORKSPACE:-${ws}}"
-    printf 'LAUNCH_RUNTIME_CONTAINER=%q\n' "$(container_name "${ws}")"
+    printf 'LAUNCH_EVENT_AT=%q\n' "${event_at}"
+    printf 'LAUNCH_RUNTIME_WORKSPACE=%q\n' "${runtime_workspace}"
+    printf 'LAUNCH_RUNTIME_CONTAINER=%q\n' "${runtime_container}"
     printf 'LAUNCH_RUNTIME_CONFIG_HASH=%q\n' "${config_hash}"
     printf 'LAUNCH_RUNTIME_IMAGE_REF=%q\n' "${IMAGE}"
     printf 'LAUNCH_RUNTIME_IMAGE_ID=%q\n' "${image_id}"
@@ -1374,8 +1378,15 @@ write_launch_state() {
     printf 'LAUNCH_BUDGET_CALIBRATE_ENABLED=%q\n' "${SUMMARY_BUDGET_CALIBRATE_ENABLED}"
     printf 'LAUNCH_BUDGET_SNAPSHOT_INTERVAL=%q\n' "${SUMMARY_BUDGET_SNAPSHOT_INTERVAL}"
     printf 'LAUNCH_PROVIDER_PREFERENCE=%q\n' "${SUMMARY_PROVIDER_PREFERENCE}"
-    printf 'LAUNCH_PROVIDER_ENABLED=%q\n' "$(join_csv "${SUMMARY_ENABLED_PROVIDERS[@]}")"
+    printf 'LAUNCH_PROVIDER_ENABLED=%q\n' "${provider_enabled}"
     printf 'LAUNCH_PROJECT_COUNT=%q\n' "${SUMMARY_PROJECT_COUNT}"
+    printf 'LAUNCH_WORKSPACE=%q\n' "${runtime_workspace}"
+    printf 'LAUNCH_CONTAINER=%q\n' "${runtime_container}"
+    printf 'LAUNCH_AT=%q\n' "${event_at}"
+    printf 'LAUNCH_CONFIG_HASH=%q\n' "${config_hash}"
+    printf 'LAUNCH_IMAGE_REF=%q\n' "${IMAGE}"
+    printf 'LAUNCH_IMAGE_ID=%q\n' "${image_id}"
+    printf 'LAUNCH_ENABLED_PROVIDERS=%q\n' "${provider_enabled}"
   } > "${state_file}"
 }
 
