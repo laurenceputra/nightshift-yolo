@@ -89,7 +89,7 @@ EOF
 chmod +x "${FAKE_BIN}/docker" "${FAKE_BIN}/gh"
 
 success_output="$(GH_AUTH_OK=1 "${ROOT}/bin/nightshift-yolo" preflight --workspace "${WORKDIR}" --copilot)"
-assert_contains "${success_output}" 'Preflight: PASS (with warnings)'
+assert_contains "${success_output}" 'Preflight status: PASS (with warnings)'
 assert_contains "${success_output}" 'PASS Docker CLI'
 assert_contains "${success_output}" 'PASS Docker daemon'
 assert_contains "${success_output}" 'PASS Copilot auth files'
@@ -103,7 +103,7 @@ mkdir -p "${HOME}/.ssh"
 printf 'fake-private-key\n' > "${HOME}/.ssh/id_ed25519"
 
 container_ssh_output="$("${ROOT}/bin/nightshift-yolo" preflight --workspace "${WORKDIR}" --codex --include ssh-container)"
-assert_contains "${container_ssh_output}" 'Preflight: PASS'
+assert_contains "${container_ssh_output}" 'Preflight status: PASS'
 assert_contains "${container_ssh_output}" 'PASS SSH auth'
 
 rm -rf "${HOME}/.copilot"
@@ -117,6 +117,6 @@ if [[ "${failure_status}" == '0' ]]; then
   echo 'Expected preflight failure when Copilot prerequisites are missing.' >&2
   exit 1
 fi
-assert_contains "${failure_output}" 'Preflight: FAIL'
+assert_contains "${failure_output}" 'Preflight status: FAIL'
 assert_contains "${failure_output}" 'missing ~/.copilot auth material'
 assert_contains "${failure_output}" 'GitHub CLI auth is required when Copilot is enabled'

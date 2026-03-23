@@ -41,8 +41,14 @@ assert_contains "${default_config}" "  - path: '/workspace/active-b'"
 assert_contains "${default_projects}" 'active-a'
 assert_contains "${default_projects}" 'active-b'
 assert_not_contains "${default_projects}" 'stale'
+assert_contains "${default_summary}" 'event_name=config.generated'
+assert_contains "${default_summary}" 'event_status=ready'
+assert_contains "${default_summary}" "runtime_workspace=${WORKDIR}"
+assert_contains "${default_summary}" 'provider_enabled=codex,copilot'
 assert_contains "${default_summary}" 'provider_preference=codex,copilot'
 assert_contains "${default_summary}" 'project_count=2'
+assert_contains "${default_summary}" 'project_path=active-a'
+assert_contains "${default_summary}" 'project_path=active-b'
 
 copilot_budget_out="${WORKDIR}/copilot-budget.yaml"
 copilot_budget_summary="${WORKDIR}/copilot-budget-summary.env"

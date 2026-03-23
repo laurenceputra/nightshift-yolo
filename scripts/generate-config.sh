@@ -510,7 +510,27 @@ fi
 
 if [[ -n "${SUMMARY_OUTPUT}" ]]; then
   : > "${SUMMARY_OUTPUT}"
-  printf 'workspace=%s\n' "${WORKSPACE}" >> "${SUMMARY_OUTPUT}"
+  enabled_providers_csv=""
+  first=1
+  if [[ "${REQUESTED_CODEX}" == "1" ]]; then
+    enabled_providers_csv='codex'
+    first=0
+  fi
+  if [[ "${REQUESTED_COPILOT}" == "1" ]]; then
+    if [[ "${first}" == "0" ]]; then
+      enabled_providers_csv+=","
+    fi
+    enabled_providers_csv+='copilot'
+  fi
+
+  declare -a summary_projects=()
+  while IFS= read -r project_path; do
+    summary_projects+=("$(workspace_relative "${project_path}")")
+  done < "${tmp_projects}"
+
+  printf 'event_name=config.generated\n' >> "${SUMMARY_OUTPUT}"
+  printf 'event_status=ready\n' >> "${SUMMARY_OUTPUT}"
+  printf 'runtime_workspace=%s\n' "${WORKSPACE}" >> "${SUMMARY_OUTPUT}"
   printf 'budget_mode=daily\n' >> "${SUMMARY_OUTPUT}"
   printf 'budget_max_percent=%s\n' "${MAX_PERCENT}" >> "${SUMMARY_OUTPUT}"
   printf 'budget_reserve_percent=%s\n' "${RESERVE_PERCENT}" >> "${SUMMARY_OUTPUT}"
@@ -520,29 +540,10 @@ if [[ -n "${SUMMARY_OUTPUT}" ]]; then
   printf 'budget_weekly_tokens=%s\n' "${WEEKLY_TOKENS}" >> "${SUMMARY_OUTPUT}"
   printf 'budget_copilot_monthly_requests=%s\n' "${COPILOT_MONTHLY_REQUESTS}" >> "${SUMMARY_OUTPUT}"
   printf 'budget_copilot_weekly_budget=%s\n' "${COPILOT_WEEKLY_BUDGET}" >> "${SUMMARY_OUTPUT}"
-  printf 'provider_preference=' >> "${SUMMARY_OUTPUT}"
-  first=1
-  if [[ "${REQUESTED_CODEX}" == "1" ]]; then
-    printf '%s' 'codex' >> "${SUMMARY_OUTPUT}"
-    first=0
-  fi
-  if [[ "${REQUESTED_COPILOT}" == "1" ]]; then
-    if [[ "${first}" == "0" ]]; then
-      printf ',' >> "${SUMMARY_OUTPUT}"
-    fi
-    printf '%s' 'copilot' >> "${SUMMARY_OUTPUT}"
-  fi
-  printf '\n' >> "${SUMMARY_OUTPUT}"
-  if [[ "${REQUESTED_CODEX}" == "1" ]]; then
-    printf 'provider_enabled=codex\n' >> "${SUMMARY_OUTPUT}"
-  fi
-  if [[ "${REQUESTED_COPILOT}" == "1" ]]; then
-    printf 'provider_enabled=copilot\n' >> "${SUMMARY_OUTPUT}"
-  fi
-  project_count=0
-  while IFS= read -r project_path; do
-    project_count=$((project_count + 1))
-    printf 'project=%s\n' "$(workspace_relative "${project_path}")" >> "${SUMMARY_OUTPUT}"
-  done < "${tmp_projects}"
-  printf 'project_count=%s\n' "${project_count}" >> "${SUMMARY_OUTPUT}"
+  printf 'provider_enabled=%s\n' "${enabled_providers_csv}" >> "${SUMMARY_OUTPUT}"
+  printf 'provider_preference=%s\n' "${enabled_providers_csv}" >> "${SUMMARY_OUTPUT}"
+  printf 'project_count=%s\n' "${#summary_projects[@]}" >> "${SUMMARY_OUTPUT}"
+  for project_path in "${summary_projects[@]}"; do
+    printf 'project_path=%s\n' "${project_path}" >> "${SUMMARY_OUTPUT}"
+  done
 fi
