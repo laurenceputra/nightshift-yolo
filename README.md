@@ -36,6 +36,7 @@ From the workspace root:
 ```bash
 nightshift-yolo preflight
 nightshift-yolo start
+nightshift-yolo changelog
 nightshift-yolo status
 nightshift-yolo logs
 nightshift-yolo stop
@@ -154,6 +155,22 @@ Run detached with provider and budget overrides:
 ```bash
 nightshift-yolo start --copilot --max-percent 70 --reserve-percent 20
 ```
+
+## Changelog generation
+
+Generate a lightweight Markdown changelog directly from git history:
+
+```bash
+nightshift-yolo changelog
+nightshift-yolo changelog --from-ref v0.9.0 --to-ref HEAD
+nightshift-yolo changelog --output /tmp/release-notes.md
+```
+
+`changelog` targets the git repository at `--workspace` (defaults to the current directory). By default it compares the latest reachable tag to `HEAD`; if the repo has no tags, it scans the full history through `HEAD`.
+
+The generated Markdown is deterministic and intentionally low-noise: commits prefixed with `docs:`, `test:`, `ci:`, and `chore:` are skipped by default, while remaining commits are grouped into `Features`, `Fixes`, `Maintenance`, and `Other`.
+
+This is an on-demand helper for drafting release notes. It does not update `CHANGELOG.md` automatically or create releases on your behalf.
 
 ## YAML defaults
 
