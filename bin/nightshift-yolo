@@ -97,6 +97,19 @@ EXCLUDE_FLAGS_SET=0
 CALIBRATE_FLAGS=0
 
 declare -a LOG_ARGS=()
+CHANGELOG_FROM_REF=""
+CHANGELOG_TO_REF="HEAD"
+CHANGELOG_OUTPUT=""
+CHANGELOG_RELEASE_LABEL=""
+CHANGELOG_RELEASE_DATE=""
+CHANGELOG_RANGE_NOTE=""
+CHANGELOG_ENTRY_SECTION="Other"
+CHANGELOG_ENTRY_TEXT=""
+CHANGELOG_EXCLUDE_ENTRY=0
+declare -a CHANGELOG_FEATURES=()
+declare -a CHANGELOG_FIXES=()
+declare -a CHANGELOG_MAINTENANCE=()
+declare -a CHANGELOG_OTHER=()
 declare -a PREFLIGHT_RESULTS=()
 declare -a PREFLIGHT_WARNING_LINES=()
 
@@ -135,6 +148,7 @@ Usage:
   nightshift-yolo status [--workspace PATH]
   nightshift-yolo logs [--workspace PATH] [docker logs args...]
   nightshift-yolo config [--workspace PATH] [common config flags]
+  nightshift-yolo changelog [--workspace PATH] [--from-ref REF] [--to-ref REF] [--output PATH]
   nightshift-yolo version
 
 Common config flags:
@@ -153,10 +167,16 @@ Common config flags:
   --exclude PATH              Repeatable repo exclude override
   --projects-file PATH        Explicit workspace-relative project manifest
 
+Changelog flags:
+  --from-ref REF              Start changelog after REF (default: latest reachable tag)
+  --to-ref REF                End changelog at REF (default: HEAD)
+  --output PATH               Write Markdown to PATH instead of stdout
+
 Notes:
   - Budget mode is fixed to daily in this release.
   - Run preflight first to validate auth, Docker, SSH, and project selection.
   - Provider ordering is preference-only; this launcher does not partition quota by provider.
+  - changelog defaults to latest tag..HEAD when a tag exists, or full history otherwise.
 EOF
 }
 
@@ -697,6 +717,183 @@ resolve_workspace() {
     fatal "Workspace does not exist: ${ws}"
   fi
   realpath_existing "${ws}"
+}
+
+git_commit_exists() {
+  local repo="$1"
+  local ref="$2"
+  git -C "${repo}" rev-parse --verify --quiet "${ref}^{commit}" >/dev/null
+}
+
+resolve_changelog_repo() {
+  local ws="$1"
+  local repo_root
+  if ! repo_root="$(git -C "${ws}" rev-parse --show-toplevel 2>/dev/null)"; then
+    fatal "Workspace is not inside a git repository: ${ws}"
+  fi
+  printf '%s\n' "${repo_root}"
+}
+
+latest_git_tag() {
+  local repo="$1"
+  local ref="${2:-HEAD}"
+  git -C "${repo}" describe --tags --abbrev=0 "${ref}" 2>/dev/null || true
+}
+
+parse_changelog_subject() {
+  local subject="$1"
+  local kind body
+  local pattern='^([[:alpha:]][[:alnum:]_-]*)(\([^)]+\))?(!)?:[[:space:]]*(.*)$'
+
+  CHANGELOG_EXCLUDE_ENTRY=0
+  CHANGELOG_ENTRY_SECTION="Other"
+  CHANGELOG_ENTRY_TEXT="$(trim_whitespace "${subject}")"
+
+  if [[ -z "${CHANGELOG_ENTRY_TEXT}" ]]; then
+    CHANGELOG_EXCLUDE_ENTRY=1
+    return
+  fi
+
+  if [[ "${CHANGELOG_ENTRY_TEXT}" =~ ${pattern} ]]; then
+    kind="$(lower "${BASH_REMATCH[1]}")"
+    body="$(trim_whitespace "${BASH_REMATCH[4]}")"
+    if [[ -z "${body}" ]]; then
+      CHANGELOG_EXCLUDE_ENTRY=1
+      return
+    fi
+    CHANGELOG_ENTRY_TEXT="${body}"
+    case "${kind}" in
+      feat|feature)
+        CHANGELOG_ENTRY_SECTION="Features"
+        ;;
+      fix|bugfix|hotfix)
+        CHANGELOG_ENTRY_SECTION="Fixes"
+        ;;
+      docs|doc|test|tests|ci|chore)
+        CHANGELOG_EXCLUDE_ENTRY=1
+        ;;
+      refactor|perf|build|deps|dep|style|release|ops|infra|security)
+        CHANGELOG_ENTRY_SECTION="Maintenance"
+        ;;
+      *)
+        CHANGELOG_ENTRY_SECTION="Other"
+        ;;
+    esac
+    return
+  fi
+
+  if [[ "$(lower "${CHANGELOG_ENTRY_TEXT}")" == merge\ * ]]; then
+    CHANGELOG_EXCLUDE_ENTRY=1
+  fi
+}
+
+resolve_changelog_range() {
+  local repo="$1"
+  local exact_tag
+
+  if ! git_commit_exists "${repo}" "${CHANGELOG_TO_REF}"; then
+    fatal "Unknown git ref: ${CHANGELOG_TO_REF}"
+  fi
+
+  if [[ -n "${CHANGELOG_FROM_REF}" ]]; then
+    if ! git_commit_exists "${repo}" "${CHANGELOG_FROM_REF}"; then
+      fatal "Unknown git ref: ${CHANGELOG_FROM_REF}"
+    fi
+    CHANGELOG_RANGE_NOTE="\`${CHANGELOG_FROM_REF}..${CHANGELOG_TO_REF}\`"
+  else
+    CHANGELOG_FROM_REF="$(latest_git_tag "${repo}" "${CHANGELOG_TO_REF}")"
+    if [[ -n "${CHANGELOG_FROM_REF}" ]]; then
+      CHANGELOG_RANGE_NOTE="\`${CHANGELOG_FROM_REF}..${CHANGELOG_TO_REF}\`"
+    else
+      CHANGELOG_RANGE_NOTE="full history through \`${CHANGELOG_TO_REF}\`"
+    fi
+  fi
+
+  if exact_tag="$(git -C "${repo}" describe --tags --exact-match "${CHANGELOG_TO_REF}" 2>/dev/null)"; then
+    CHANGELOG_RELEASE_LABEL="${exact_tag}"
+  elif [[ "${CHANGELOG_TO_REF}" == "HEAD" ]]; then
+    CHANGELOG_RELEASE_LABEL="Unreleased"
+  else
+    CHANGELOG_RELEASE_LABEL="${CHANGELOG_TO_REF}"
+  fi
+
+  CHANGELOG_RELEASE_DATE="$(git -C "${repo}" show -s --format=%cs "${CHANGELOG_TO_REF}")"
+}
+
+collect_changelog_entries() {
+  local repo="$1"
+  local subject
+  local -a log_args
+
+  CHANGELOG_FEATURES=()
+  CHANGELOG_FIXES=()
+  CHANGELOG_MAINTENANCE=()
+  CHANGELOG_OTHER=()
+
+  log_args=(-C "${repo}" log --no-merges --reverse --format=%s)
+  if [[ -n "${CHANGELOG_FROM_REF}" ]]; then
+    log_args+=("${CHANGELOG_FROM_REF}..${CHANGELOG_TO_REF}")
+  else
+    log_args+=("${CHANGELOG_TO_REF}")
+  fi
+
+  while IFS= read -r subject || [[ -n "${subject}" ]]; do
+    parse_changelog_subject "${subject}"
+    if [[ "${CHANGELOG_EXCLUDE_ENTRY}" == "1" ]]; then
+      continue
+    fi
+    case "${CHANGELOG_ENTRY_SECTION}" in
+      Features)
+        CHANGELOG_FEATURES+=("${CHANGELOG_ENTRY_TEXT}")
+        ;;
+      Fixes)
+        CHANGELOG_FIXES+=("${CHANGELOG_ENTRY_TEXT}")
+        ;;
+      Maintenance)
+        CHANGELOG_MAINTENANCE+=("${CHANGELOG_ENTRY_TEXT}")
+        ;;
+      *)
+        CHANGELOG_OTHER+=("${CHANGELOG_ENTRY_TEXT}")
+        ;;
+    esac
+  done < <(git "${log_args[@]}")
+}
+
+print_changelog_section() {
+  local title="$1"
+  shift || true
+
+  if [[ "${#}" == "0" ]]; then
+    return
+  fi
+
+  local entry
+  printf '### %s\n\n' "${title}"
+  for entry in "$@"; do
+    printf -- '- %s\n' "${entry}"
+  done
+  printf '\n'
+}
+
+render_changelog_markdown() {
+  local repo="$1"
+  local repo_name
+
+  repo_name="$(basename "${repo}")"
+
+  printf '# Changelog\n\n'
+  printf '## %s - %s\n\n' "${CHANGELOG_RELEASE_LABEL}" "${CHANGELOG_RELEASE_DATE}"
+  printf 'Generated from %s for `%s`.\n\n' "${CHANGELOG_RANGE_NOTE}" "${repo_name}"
+
+  if [[ "${#CHANGELOG_FEATURES[@]}" == "0" && "${#CHANGELOG_FIXES[@]}" == "0" && "${#CHANGELOG_MAINTENANCE[@]}" == "0" && "${#CHANGELOG_OTHER[@]}" == "0" ]]; then
+    printf 'No user-facing changes found in %s.\n' "${CHANGELOG_RANGE_NOTE}"
+    return
+  fi
+
+  print_changelog_section "Features" "${CHANGELOG_FEATURES[@]}"
+  print_changelog_section "Fixes" "${CHANGELOG_FIXES[@]}"
+  print_changelog_section "Maintenance" "${CHANGELOG_MAINTENANCE[@]}"
+  print_changelog_section "Other" "${CHANGELOG_OTHER[@]}"
 }
 
 join_csv() {
@@ -1625,6 +1822,44 @@ parse_logs_args() {
   done
 }
 
+parse_changelog_args() {
+  CHANGELOG_FROM_REF=""
+  CHANGELOG_TO_REF="HEAD"
+  CHANGELOG_OUTPUT=""
+
+  while [[ "${#}" -gt 0 ]]; do
+    case "${1}" in
+      --workspace)
+        require_arg '--workspace' "${2:-}"
+        WORKSPACE="${2}"
+        shift 2
+        ;;
+      --from-ref)
+        require_arg '--from-ref' "${2:-}"
+        CHANGELOG_FROM_REF="${2}"
+        shift 2
+        ;;
+      --to-ref)
+        require_arg '--to-ref' "${2:-}"
+        CHANGELOG_TO_REF="${2}"
+        shift 2
+        ;;
+      --output)
+        require_arg '--output' "${2:-}"
+        CHANGELOG_OUTPUT="${2}"
+        shift 2
+        ;;
+      --help|-h)
+        usage
+        exit 0
+        ;;
+      *)
+        fatal "Unknown argument: ${1}"
+        ;;
+    esac
+  done
+}
+
 config_cmd() {
   WORKSPACE="$(resolve_workspace "${WORKSPACE}")"
   local target_path tmp_dir render_path projects_path summary_path
@@ -1852,6 +2087,24 @@ logs_cmd() {
   docker logs "${LOG_ARGS[@]}" "$(container_name "${WORKSPACE}")"
 }
 
+changelog_cmd() {
+  WORKSPACE="$(resolve_workspace "${WORKSPACE}")"
+
+  local repo_root output_dir
+  repo_root="$(resolve_changelog_repo "${WORKSPACE}")"
+  resolve_changelog_range "${repo_root}"
+  collect_changelog_entries "${repo_root}"
+
+  if [[ -n "${CHANGELOG_OUTPUT}" ]]; then
+    output_dir="$(dirname "${CHANGELOG_OUTPUT}")"
+    mkdir -p "${output_dir}"
+    render_changelog_markdown "${repo_root}" > "${CHANGELOG_OUTPUT}"
+    printf 'Wrote changelog to %s\n' "${CHANGELOG_OUTPUT}"
+  else
+    render_changelog_markdown "${repo_root}"
+  fi
+}
+
 main() {
   local cmd="${1:-}"
   if [[ -z "${cmd}" ]]; then
@@ -1884,6 +2137,10 @@ main() {
     logs)
       parse_logs_args "$@"
       logs_cmd
+      ;;
+    changelog)
+      parse_changelog_args "$@"
+      changelog_cmd
       ;;
     version|--version)
       print_versions

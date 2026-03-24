@@ -24,6 +24,20 @@ make_repo() {
   GIT_AUTHOR_DATE="${when}" GIT_COMMITTER_DATE="${when}" git -C "${path}" commit -q -m "init"
 }
 
+make_commit() {
+  local path="$1"
+  local when="$2"
+  local message="$3"
+  GIT_AUTHOR_DATE="${when}" GIT_COMMITTER_DATE="${when}" git -C "${path}" commit -q --allow-empty -m "${message}"
+}
+
+make_tag() {
+  local path="$1"
+  local name="$2"
+  local ref="${3:-HEAD}"
+  git -C "${path}" tag "${name}" "${ref}"
+}
+
 assert_contains() {
   local haystack="$1"
   local needle="$2"
