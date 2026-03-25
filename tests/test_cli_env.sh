@@ -28,6 +28,14 @@ assert_contains "${env_output}" 'Providers: codex'
 assert_contains "${env_output}" 'calibrate=false'
 assert_contains "${env_output}" 'manual-only'
 
+multi_include_output="$(
+  NIGHTSHIFT_YOLO_INCLUDE=manual-only:active-a/subdir \
+  "${ROOT}/bin/nightshift-yolo" config --workspace "${WORKDIR}" --codex
+)"
+
+assert_contains "${multi_include_output}" 'manual-only'
+assert_contains "${multi_include_output}" 'active-a'
+
 cli_replace_output="$(
   NIGHTSHIFT_YOLO_INCLUDE=manual-only \
   "${ROOT}/bin/nightshift-yolo" config --workspace "${WORKDIR}" --include active-a/subdir --codex

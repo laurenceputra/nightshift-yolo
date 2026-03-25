@@ -45,6 +45,7 @@ export NIGHTSHIFT_STUB_LOG="${run_log}"
 
 NIGHTSHIFT_YOLO_RUN_ONCE=1 \
 NIGHTSHIFT_YOLO_IGNORE_BUDGET=true \
+NIGHTSHIFT_YOLO_MAX_PROJECTS=0 \
 NIGHTSHIFT_YOLO_ENABLED_PROVIDERS=copilot \
 "${ROOT}/docker/run-loop.sh" >/dev/null
 
@@ -56,6 +57,7 @@ assert_contains "${copilot_run}" 'run run --yes --max-tasks 1 --ignore-budget'
 : > "${run_log}"
 NIGHTSHIFT_YOLO_RUN_ONCE=1 \
 NIGHTSHIFT_YOLO_IGNORE_BUDGET=true \
+NIGHTSHIFT_YOLO_MAX_PROJECTS=0 \
 NIGHTSHIFT_YOLO_ENABLED_PROVIDERS=codex,copilot \
 "${ROOT}/docker/run-loop.sh" >/dev/null
 
