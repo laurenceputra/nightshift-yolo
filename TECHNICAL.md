@@ -17,13 +17,14 @@ The launcher keeps Nightshift CLI concerns on the host side and runs Nightshift 
 
 When native image validation is needed, the launcher also creates a temporary container home directory, mounts the rendered config there, and runs Nightshift against that temporary home instead of the persisted launcher state path.
 
-## Budget settings flow
+## Launcher settings flow
 
-Budget settings follow this precedence order:
+Launcher settings follow this precedence order:
 
 1. CLI flags
 2. environment variables
-3. built-in defaults
+3. YAML defaults from `--config-file`, `nightshift-yolo.yaml`, or `.nightshift-yolo.yaml`
+4. built-in defaults
 
 Current first-pass defaults are:
 

@@ -91,6 +91,10 @@ assert_contains "${prestart_output}" 'Last successful launch: none recorded'
 assert_contains "${prestart_output}" 'Last generated config exists: no'
 assert_contains "${prestart_output}" "Generated config path: ${XDG_STATE_HOME}/nightshift-yolo/"
 
+fallback_state_output="$(env -u XDG_STATE_HOME DOCKER_STUB_CONTAINER_STATUS=running "${ROOT}/bin/nightshift-yolo" status --workspace "${WORKDIR}")"
+assert_contains "${fallback_state_output}" 'Last generated config exists: no'
+assert_contains "${fallback_state_output}" "Generated config path: ${HOME}/.local/state/nightshift-yolo/"
+
 DOCKER_STUB_CONTAINER_STATUS=running "${ROOT}/bin/nightshift-yolo" start --workspace "${WORKDIR}" >/dev/null
 
 status_output="$(DOCKER_STUB_CONTAINER_STATUS=running "${ROOT}/bin/nightshift-yolo" status --workspace "${WORKDIR}")"
