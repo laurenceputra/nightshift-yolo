@@ -63,3 +63,10 @@ cli_override_output="$(
   "${ROOT}/bin/nightshift-yolo" config --workspace "${WORKDIR}" --config-file "${CONFIG_FILE}" --max-percent 90
 )"
 assert_contains "${cli_override_output}" 'Budget: mode=daily max=90% reserve=10% billing=api calibrate=false snapshot=45m'
+
+sample_output="$("${ROOT}/bin/nightshift-yolo" config --workspace "${WORKDIR}" --config-file "${ROOT}/nightshift-yolo.yaml.sample")"
+assert_contains "${sample_output}" 'Providers: copilot'
+assert_contains "${sample_output}" 'Budget: mode=daily max=80% reserve=20% billing=subscription calibrate=true snapshot=30m'
+assert_contains "${sample_output}" 'copilot: 300'
+assert_contains "${sample_output}" '  - active-a'
+assert_contains "${sample_output}" '  - active-b'

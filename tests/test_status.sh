@@ -86,6 +86,15 @@ EOF
 
 chmod +x "${FAKE_BIN}/docker" "${FAKE_BIN}/gh"
 
+prestart_output="$(DOCKER_STUB_CONTAINER_STATUS=running "${ROOT}/bin/nightshift-yolo" status --workspace "${WORKDIR}")"
+assert_contains "${prestart_output}" 'Last successful launch: none recorded'
+assert_contains "${prestart_output}" 'Last generated config exists: no'
+assert_contains "${prestart_output}" "Generated config path: ${XDG_STATE_HOME}/nightshift-yolo/"
+
+fallback_state_output="$(env -u XDG_STATE_HOME DOCKER_STUB_CONTAINER_STATUS=running "${ROOT}/bin/nightshift-yolo" status --workspace "${WORKDIR}")"
+assert_contains "${fallback_state_output}" 'Last generated config exists: no'
+assert_contains "${fallback_state_output}" "Generated config path: ${HOME}/.local/state/nightshift-yolo/"
+
 DOCKER_STUB_CONTAINER_STATUS=running "${ROOT}/bin/nightshift-yolo" start --workspace "${WORKDIR}" >/dev/null
 
 status_output="$(DOCKER_STUB_CONTAINER_STATUS=running "${ROOT}/bin/nightshift-yolo" status --workspace "${WORKDIR}")"
@@ -99,3 +108,13 @@ drift_output="$(NIGHTSHIFT_YOLO_MAX_PERCENT=70 DOCKER_STUB_CONTAINER_STATUS=runn
 assert_contains "${drift_output}" 'Drift: config, budget'
 assert_contains "${drift_output}" 'Current would-be values:'
 assert_contains "${drift_output}" 'max=70%'
+
+state_file="$(find "${XDG_STATE_HOME}" -name last-launch.env -print -quit)"
+legacy_state="$(mktemp)"
+trap 'rm -rf "${WORKDIR}" "${TEST_HOME}" "${FAKE_BIN}" "${DOCKER_STATE}" "${legacy_state}"' EXIT
+awk '!/^LAUNCH_IMAGE_ID=/' "${state_file}" > "${legacy_state}"
+mv "${legacy_state}" "${state_file}"
+
+legacy_output="$(DOCKER_STUB_CONTAINER_STATUS=running "${ROOT}/bin/nightshift-yolo" status --workspace "${WORKDIR}")"
+assert_contains "${legacy_output}" 'Last successful launch:'
+assert_contains "${legacy_output}" 'Drift: none'

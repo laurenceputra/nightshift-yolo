@@ -28,6 +28,8 @@ from `~/.local/bin` by default. Override paths with:
 
 Install copies only runtime files (`bin/`, `scripts/`, `docker/`, `Dockerfile`,
 `VERSION`) plus `nightshift-yolo.yaml.sample` into the install directory.
+Reinstalling preserves existing `nightshift-yolo.yaml` and `.nightshift-yolo.yaml`
+files in that install directory.
 
 ## Quickstart
 
