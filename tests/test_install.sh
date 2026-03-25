@@ -11,6 +11,9 @@ trap 'rm -rf "${WORKDIR}" "${TEST_HOME}"' EXIT
 export HOME="${TEST_HOME}"
 export NIGHTSHIFT_YOLO_BIN_DIR="${WORKDIR}/bin"
 
+mkdir -p "${HOME}/.copilot" "${HOME}/.config/gh"
+make_repo "${WORKDIR}/active" "$(recent_iso 2)"
+
 install_output="$(${ROOT}/install.sh)"
 
 assert_contains "${install_output}" "Installed runtime to ${HOME}/.nightshift-yolo"
@@ -56,6 +59,15 @@ fi
 help_output="$(${NIGHTSHIFT_YOLO_BIN_DIR}/nightshift-yolo help)"
 assert_contains "${help_output}" 'Usage:'
 
-cp "${HOME}/.nightshift-yolo/nightshift-yolo.yaml.sample" "${HOME}/.nightshift-yolo/nightshift-yolo.yaml"
+cp "${HOME}/.nightshift-yolo/nightshift-yolo.yaml.sample" "${HOME}/.nightshift-yolo/.nightshift-yolo.yaml"
+discovered_config_output="$(${NIGHTSHIFT_YOLO_BIN_DIR}/nightshift-yolo config --workspace "${WORKDIR}")"
+assert_contains "${discovered_config_output}" 'Providers: copilot'
+assert_contains "${discovered_config_output}" 'Budget: mode=daily max=80% reserve=20% billing=subscription calibrate=true snapshot=30m'
+assert_contains "${discovered_config_output}" 'copilot: 300'
+
+printf 'visible-preserved-config\n' > "${HOME}/.nightshift-yolo/nightshift-yolo.yaml"
+printf 'hidden-preserved-config\n' > "${HOME}/.nightshift-yolo/.nightshift-yolo.yaml"
 install_output_second="$(${ROOT}/install.sh)"
 assert_not_contains "${install_output_second}" 'Sample config:'
+assert_contains "$(<"${HOME}/.nightshift-yolo/nightshift-yolo.yaml")" 'visible-preserved-config'
+assert_contains "$(<"${HOME}/.nightshift-yolo/.nightshift-yolo.yaml")" 'hidden-preserved-config'
