@@ -4,18 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "${ROOT}/tests/helpers.sh"
 
-WORKDIR="$(mktemp -d)"
-TEST_HOME="$(mktemp -d)"
-FAKE_BIN="$(mktemp -d)"
-DOCKER_STATE="$(mktemp -d)"
-trap 'rm -rf "${WORKDIR}" "${TEST_HOME}" "${FAKE_BIN}" "${DOCKER_STATE}"' EXIT
-
-export HOME="${TEST_HOME}"
-export XDG_STATE_HOME="${WORKDIR}/state"
-export PATH="${FAKE_BIN}:${PATH}"
-export DOCKER_STUB_STATE="${DOCKER_STATE}"
-
-mkdir -p "${HOME}/.codex"
+setup_docker_test_env
+make_test_home_dirs ".codex"
 make_repo "${WORKDIR}/active" "$(recent_iso 2)"
 
 cat > "${FAKE_BIN}/docker" <<'EOF'
@@ -101,16 +91,8 @@ esac
 exit 0
 EOF
 
-cat > "${FAKE_BIN}/gh" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == 'auth' && "${2:-}" == 'status' ]]; then
-  exit 1
-fi
-exit 0
-EOF
-
-chmod +x "${FAKE_BIN}/docker" "${FAKE_BIN}/gh"
+write_fake_gh_auth_stub always-fail
+chmod +x "${FAKE_BIN}/docker"
 
 "${ROOT}/bin/nightshift-yolo" start --workspace "${WORKDIR}" --codex >/dev/null
 

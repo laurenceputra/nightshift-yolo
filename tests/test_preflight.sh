@@ -4,18 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "${ROOT}/tests/helpers.sh"
 
-WORKDIR="$(mktemp -d)"
-TEST_HOME="$(mktemp -d)"
-FAKE_BIN="$(mktemp -d)"
-DOCKER_STATE="$(mktemp -d)"
-trap 'rm -rf "${WORKDIR}" "${TEST_HOME}" "${FAKE_BIN}" "${DOCKER_STATE}"' EXIT
-
-export HOME="${TEST_HOME}"
-export XDG_STATE_HOME="${WORKDIR}/state"
-export PATH="${FAKE_BIN}:${PATH}"
-export DOCKER_STUB_STATE="${DOCKER_STATE}"
-
-mkdir -p "${HOME}/.codex" "${HOME}/.copilot" "${HOME}/.config/gh"
+setup_docker_test_env
+make_test_home_dirs ".codex" ".copilot" ".config/gh"
 make_repo "${WORKDIR}/active" "$(recent_iso 4)"
 
 cat > "${FAKE_BIN}/docker" <<'EOF'
@@ -74,19 +64,8 @@ esac
 exit 0
 EOF
 
-cat > "${FAKE_BIN}/gh" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == 'auth' && "${2:-}" == 'status' ]]; then
-  if [[ "${GH_AUTH_OK:-1}" == '1' ]]; then
-    exit 0
-  fi
-  exit 1
-fi
-exit 0
-EOF
-
-chmod +x "${FAKE_BIN}/docker" "${FAKE_BIN}/gh"
+write_fake_gh_auth_stub env-toggle
+chmod +x "${FAKE_BIN}/docker"
 
 success_output="$(GH_AUTH_OK=1 "${ROOT}/bin/nightshift-yolo" preflight --workspace "${WORKDIR}" --copilot)"
 assert_contains "${success_output}" 'Preflight: PASS (with warnings)'

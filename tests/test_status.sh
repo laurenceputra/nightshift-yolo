@@ -4,18 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "${ROOT}/tests/helpers.sh"
 
-WORKDIR="$(mktemp -d)"
-TEST_HOME="$(mktemp -d)"
-FAKE_BIN="$(mktemp -d)"
-DOCKER_STATE="$(mktemp -d)"
-trap 'rm -rf "${WORKDIR}" "${TEST_HOME}" "${FAKE_BIN}" "${DOCKER_STATE}"' EXIT
-
-export HOME="${TEST_HOME}"
-export XDG_STATE_HOME="${WORKDIR}/state"
-export PATH="${FAKE_BIN}:${PATH}"
-export DOCKER_STUB_STATE="${DOCKER_STATE}"
-
-mkdir -p "${HOME}/.codex" "${HOME}/.copilot" "${HOME}/.config/gh"
+setup_docker_test_env
+make_test_home_dirs ".codex" ".copilot" ".config/gh"
 make_repo "${WORKDIR}/active" "$(recent_iso 2)"
 
 cat > "${FAKE_BIN}/docker" <<'EOF'
@@ -75,16 +65,8 @@ esac
 exit 0
 EOF
 
-cat > "${FAKE_BIN}/gh" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == 'auth' && "${2:-}" == 'status' ]]; then
-  exit 0
-fi
-exit 0
-EOF
-
-chmod +x "${FAKE_BIN}/docker" "${FAKE_BIN}/gh"
+write_fake_gh_auth_stub always-pass
+chmod +x "${FAKE_BIN}/docker"
 
 prestart_output="$(DOCKER_STUB_CONTAINER_STATUS=running "${ROOT}/bin/nightshift-yolo" status --workspace "${WORKDIR}")"
 assert_contains "${prestart_output}" 'Last successful launch: none recorded'
@@ -111,7 +93,7 @@ assert_contains "${drift_output}" 'max=70%'
 
 state_file="$(find "${XDG_STATE_HOME}" -name last-launch.env -print -quit)"
 legacy_state="$(mktemp)"
-trap 'rm -rf "${WORKDIR}" "${TEST_HOME}" "${FAKE_BIN}" "${DOCKER_STATE}" "${legacy_state}"' EXIT
+add_test_cleanup_path "${legacy_state}"
 awk '!/^LAUNCH_IMAGE_ID=/' "${state_file}" > "${legacy_state}"
 mv "${legacy_state}" "${state_file}"
 
