@@ -27,6 +27,11 @@ if [[ ! -x "${HOME}/.nightshift-yolo/scripts/generate-config.sh" ]]; then
   exit 1
 fi
 
+if [[ ! -x "${HOME}/.nightshift-yolo/scripts/scan-dependency-risks.sh" ]]; then
+  echo 'Expected installed dependency risk scanner in ~/.nightshift-yolo/scripts/scan-dependency-risks.sh' >&2
+  exit 1
+fi
+
 if [[ ! -f "${HOME}/.nightshift-yolo/nightshift-yolo.yaml.sample" ]]; then
   echo 'Expected sample YAML in ~/.nightshift-yolo/nightshift-yolo.yaml.sample' >&2
   exit 1
@@ -55,6 +60,7 @@ fi
 
 help_output="$(${NIGHTSHIFT_YOLO_BIN_DIR}/nightshift-yolo help)"
 assert_contains "${help_output}" 'Usage:'
+assert_contains "${help_output}" 'nightshift-yolo dependency-risk'
 
 cp "${HOME}/.nightshift-yolo/nightshift-yolo.yaml.sample" "${HOME}/.nightshift-yolo/nightshift-yolo.yaml"
 install_output_second="$(${ROOT}/install.sh)"

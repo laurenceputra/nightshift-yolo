@@ -148,6 +148,20 @@ Version reporting follows these rules:
 - if the selected image is locally available and Docker is reachable, the launcher reports both image-label versions and effective binary versions from the image
 - if the image is unavailable, image and effective versions are reported as unavailable
 
+## Dependency risk scanner
+
+`dependency-risk` delegates to `scripts/scan-dependency-risks.sh`, which intentionally stays static and offline. The command only inspects local runtime files shipped with the launcher install, so it remains deterministic and side-effect free.
+
+Current heuristics inspect:
+
+- `Dockerfile` for `FROM` lines that use mutable tags instead of digests
+- `Dockerfile` for `apt-get install` packages that are not version-pinned
+- `bin/nightshift-yolo` for runtime resolution of the latest Nightshift, Codex, and Copilot versions
+- `bin/nightshift-yolo` for `docker build --pull`, which refreshes upstream layers during image rebuilds
+- `bin/nightshift-yolo` for host-side `node -e` helpers that keep part of launcher behavior outside Docker
+
+The scanner does not query live vulnerability databases, registry advisory APIs, or transitive dependency graphs. Findings are explanatory heuristics with source file references, evidence, and rationale so future maintenance can keep the implementation aligned with the documented scope.
+
 ## Host/runtime dependencies
 
 The launcher still depends on some host-side tools even though Nightshift runs in Docker:

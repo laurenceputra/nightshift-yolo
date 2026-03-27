@@ -35,6 +35,7 @@ From the workspace root:
 
 ```bash
 nightshift-yolo preflight
+nightshift-yolo dependency-risk
 nightshift-yolo start
 nightshift-yolo status
 nightshift-yolo logs
@@ -153,6 +154,25 @@ Run detached with provider and budget overrides:
 
 ```bash
 nightshift-yolo start --copilot --max-percent 70 --reserve-percent 20
+```
+
+## Dependency risk scanning
+
+`nightshift-yolo dependency-risk` is a read-only, static report over the launcher's own runtime files.
+
+It currently checks for:
+
+- floating Docker base image tags in `Dockerfile`
+- unpinned `apt-get install` packages in `Dockerfile`
+- runtime resolution of the latest Nightshift, Codex, and Copilot versions in `bin/nightshift-yolo`
+- build/host assumptions such as `docker build --pull` and host-side `node -e` helpers
+
+It does not query live CVE feeds, external advisory services, or transitive dependency graphs. Treat the output as deterministic supply-chain and maintenance heuristics, not a full vulnerability audit.
+
+Example:
+
+```bash
+nightshift-yolo dependency-risk
 ```
 
 ## YAML defaults

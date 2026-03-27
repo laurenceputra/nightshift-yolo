@@ -35,6 +35,7 @@ BIN_DIR="$(cd "$(dirname "${SELF_PATH}")" && pwd)"
 REPO_DIR="$(cd "${BIN_DIR}/.." && pwd)"
 VERSION_FILE="${REPO_DIR}/VERSION"
 GENERATOR="${REPO_DIR}/scripts/generate-config.sh"
+DEPENDENCY_RISK_SCANNER="${REPO_DIR}/scripts/scan-dependency-risks.sh"
 DOCKERFILE="${REPO_DIR}/Dockerfile"
 
 IMAGE="${NIGHTSHIFT_YOLO_IMAGE:-nightshift-yolo:local}"
@@ -138,6 +139,7 @@ Usage:
   nightshift-yolo status [--workspace PATH]
   nightshift-yolo logs [--workspace PATH] [docker logs args...]
   nightshift-yolo config [--workspace PATH] [common config flags]
+  nightshift-yolo dependency-risk [--workspace PATH]
   nightshift-yolo version
 
 Common config flags:
@@ -1951,6 +1953,14 @@ status_cmd() {
   fi
 }
 
+dependency_risk_cmd() {
+  WORKSPACE="$(resolve_workspace "${WORKSPACE}")"
+  if [[ ! -x "${DEPENDENCY_RISK_SCANNER}" ]]; then
+    fatal "Dependency risk scanner is missing or not executable: ${DEPENDENCY_RISK_SCANNER}"
+  fi
+  "${DEPENDENCY_RISK_SCANNER}" --repo-dir "${REPO_DIR}" --workspace "${WORKSPACE}"
+}
+
 stop_cmd() {
   WORKSPACE="$(resolve_workspace "${WORKSPACE}")"
   if ! docker_cli_available || ! docker_daemon_available; then
@@ -1994,6 +2004,10 @@ main() {
     config)
       parse_start_like_args "$@"
       config_cmd
+      ;;
+    dependency-risk)
+      parse_workspace_only_args "$@"
+      dependency_risk_cmd
       ;;
     status)
       parse_workspace_only_args "$@"
