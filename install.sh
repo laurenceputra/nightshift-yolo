@@ -37,6 +37,7 @@ copy_runtime_files() {
   mkdir -p "${INSTALL_DIR}/bin" "${INSTALL_DIR}/scripts" "${INSTALL_DIR}/docker"
   cp "${REPO_DIR}/bin/nightshift-yolo" "${INSTALL_DIR}/bin/nightshift-yolo"
   cp "${REPO_DIR}/scripts/generate-config.sh" "${INSTALL_DIR}/scripts/generate-config.sh"
+  cp "${REPO_DIR}/scripts/scan-dependency-risks.sh" "${INSTALL_DIR}/scripts/scan-dependency-risks.sh"
   cp "${REPO_DIR}/docker/entrypoint.sh" "${INSTALL_DIR}/docker/entrypoint.sh"
   cp "${REPO_DIR}/docker/run-loop.sh" "${INSTALL_DIR}/docker/run-loop.sh"
   cp "${REPO_DIR}/Dockerfile" "${INSTALL_DIR}/Dockerfile"
@@ -54,7 +55,10 @@ if ! mkdir -p "${BIN_DIR}" >/dev/null 2>&1; then
 fi
 
 ln -snf "${INSTALL_DIR}/bin/nightshift-yolo" "${TARGET}"
-chmod +x "${INSTALL_DIR}/bin/nightshift-yolo" "${INSTALL_DIR}/scripts/generate-config.sh"
+chmod +x \
+  "${INSTALL_DIR}/bin/nightshift-yolo" \
+  "${INSTALL_DIR}/scripts/generate-config.sh" \
+  "${INSTALL_DIR}/scripts/scan-dependency-risks.sh"
 
 printf 'Installed runtime to %s\n' "${INSTALL_DIR}"
 printf 'Installed %s -> %s\n' "${TARGET}" "${INSTALL_DIR}/bin/nightshift-yolo"
